@@ -1,10 +1,10 @@
-//! Selectable planner models shared by the CLI, desktop UI and Freefall bridge.
+//! Selectable planner models shared by the CLI, desktop UI and model gateway.
 //!
-//! Every model reported by `opencode models` is represented here, grouped by
-//! its OpenCode provider (OpenCode Go, OpenCode, Sarvam AI and local Ollama).
-//! Non-Ollama presets run through the locally managed OpenCode bridge. Local
-//! Ollama presets are passed to the Freefall brain directly so the same model
-//! picker works offline too.
+//! The preset catalog covers convenient hosted providers and local Ollama.
+//! The `custom` preset routes any user-supplied OpenAI-compatible base URL,
+//! API key and model id through the local loopback gateway. Local Ollama
+//! presets are passed to the desktop runtime directly so the same picker works
+//! offline too.
 
 use anyhow::{bail, Result};
 
@@ -16,6 +16,7 @@ pub const SARVAM_BASE_URL: &str = "https://api.sarvam.ai/v2";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PresetProvider {
+    Custom,
     Ollama,
     OpenCodeGo,
     OpenCode,
@@ -25,6 +26,7 @@ pub enum PresetProvider {
 impl PresetProvider {
     pub fn label(self) -> &'static str {
         match self {
+            PresetProvider::Custom => "Custom provider",
             PresetProvider::Ollama => "Ollama",
             PresetProvider::OpenCodeGo => "OpenCode Go",
             PresetProvider::OpenCode => "OpenCode",
@@ -34,6 +36,7 @@ impl PresetProvider {
 
     pub fn slug(self) -> &'static str {
         match self {
+            PresetProvider::Custom => "custom",
             PresetProvider::Ollama => "ollama",
             PresetProvider::OpenCodeGo => "opencode-go",
             PresetProvider::OpenCode => "opencode",
@@ -41,7 +44,7 @@ impl PresetProvider {
         }
     }
 
-    /// Whether this provider is served through the local OpenCode bridge.
+    /// Whether this provider is served through the local model gateway.
     pub fn uses_bridge(self) -> bool {
         !matches!(self, PresetProvider::Ollama)
     }
@@ -60,6 +63,16 @@ pub struct ModelPreset {
 }
 
 pub const MODEL_PRESETS: &[ModelPreset] = &[
+    ModelPreset {
+        id: "custom",
+        label: "Custom provider",
+        model: "any OpenAI-compatible model",
+        provider: PresetProvider::Custom,
+        base_url: "",
+        context_window_tokens: 128000,
+        vision_capable: false,
+        detail: "Any OpenAI-compatible endpoint · configure base URL, model and key in Settings or ANN_* env vars",
+    },
     ModelPreset {
         id: "qwen",
         label: "Qwen3.5 4B",
@@ -695,7 +708,7 @@ pub fn resolve_model_preset(name: &str) -> Result<&'static ModelPreset> {
     }
     find_model_preset(name).ok_or_else(|| {
         anyhow::anyhow!(
-            "unknown model `{}`. Use any model from `opencode models` (for example deepseek-flash-fast, deepseek-flash, qwen, gemma, phi, gpt-6-luna, big-pickle or sarvam/gemma4)",
+            "unknown model `{}`. Use a built-in preset id (for example qwen, gemma, phi, custom, deepseek-flash-fast or sarvam/gemma4), or configure the custom provider and pass its model id with ANN_BASE_URL + ANN_MODEL",
             name.trim()
         )
     })
@@ -709,25 +722,28 @@ pub fn models_for_provider(provider: PresetProvider) -> Vec<&'static str> {
         .collect()
 }
 
-/// The normal model, not the Fast one: Fast uses up an OpenCode Go plan sooner,
-/// so it is only used when the user picks it.
+/// Vendor-neutral default: a local Ollama model works without a hosted account.
 pub fn resolve_default_model() -> &'static ModelPreset {
-    resolve_model_preset("deepseek-flash").expect("default preset exists")
+    resolve_model_preset("qwen").expect("default preset exists")
 }
 
 impl ModelPreset {
-    /// The `vendor:model` spec handed to the Freefall brain.
+    /// The `vendor:model` spec handed to the desktop runtime. For the custom
+    /// preset, callers should use `Config::model_spec()` so the configured model
+    /// id is included.
     pub fn freefall_provider_spec(&self) -> String {
         match self.provider {
             PresetProvider::Ollama => format!("ollama:{}", self.model),
+            PresetProvider::Custom => "openai-compatible:custom".into(),
             _ => format!("openai-compatible:{}", self.bridge_model_id()),
         }
     }
 
-    /// Model name sent by the Freefall brain to the local OpenCode bridge.
+    /// Model name sent by the desktop runtime to the local loopback gateway.
     pub fn bridge_model_id(&self) -> String {
         match self.provider {
             PresetProvider::Ollama => self.model.to_string(),
+            PresetProvider::Custom => "custom".to_string(),
             _ => format!("{}/{}", self.provider.slug(), self.model),
         }
     }
@@ -765,7 +781,8 @@ mod tests {
     }
 
     #[test]
-    fn exposes_every_opencode_model_across_providers() {
+    fn exposes_built_in_presets_and_custom_provider() {
+        assert!(find_model_preset("custom").is_some());
         assert_eq!(
             find_model_preset("opencode-go/gpt-6-luna").unwrap().model,
             "gpt-6-luna"
@@ -788,9 +805,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_model_is_never_the_fast_one() {
-        assert_eq!(resolve_default_model().id, "deepseek-flash");
-        assert_eq!(crate::config::Config::default().model, "deepseek-flash");
+    fn the_default_model_is_vendor_neutral_local() {
+        assert_eq!(resolve_default_model().id, "qwen");
+        assert_eq!(crate::config::Config::default().model, "qwen");
     }
 
     #[test]

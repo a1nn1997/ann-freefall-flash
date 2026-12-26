@@ -1,7 +1,7 @@
-//! Command-line interface for `flashfreefall`, plus the `freefall-ui` entry
-//! point. Mirrors Harness's CLI/UI split: one shared config + engine, a
-//! slash-command REPL, non-interactive `run`, voice mode, sessions, models,
-//! doctor, config, install and UI subcommands.
+//! Command-line interface for the Ann Voice Agent (`flashfreefall` binary)
+//! and the `freefall-ui` desktop entry point. One shared config and engine
+//! power the slash-command REPL, non-interactive `run`, voice mode, sessions,
+//! models, doctor, config, install and UI subcommands.
 
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -30,13 +30,13 @@ fn open_session_store(cfg: &Config) -> Result<SessionStore> {
 #[command(
     name = "flashfreefall",
     version,
-    about = "Ann Freefall-Flash — voice-first Freefall agent CLI with OpenCode/DeepSeek models"
+    about = "Ann Voice Agent — vendor-neutral voice-first desktop agent CLI with OpenAI-compatible models"
 )]
 struct Cli {
     /// Path to a JSON config file
     #[arg(long, global = true, env = "FREEFALL_UI_CONFIG")]
     config: Option<PathBuf>,
-    /// Model preset or alias (deepseek-flash-fast, deepseek-flash, qwen, gemma, phi)
+    /// Model preset id or alias (qwen, gemma, phi, custom, or a hosted preset)
     #[arg(short = 'm', long, global = true)]
     model: Option<String>,
     /// Freefall mode: dry-run, guide, background or drive (asks before each request)
@@ -57,7 +57,7 @@ struct Cli {
 #[command(
     name = "freefall-ui",
     version,
-    about = "Ann Freefall-Flash desktop window"
+    about = "Ann Voice Agent desktop window"
 )]
 struct UiCli {
     #[arg(long, env = "FREEFALL_UI_CONFIG")]
@@ -109,7 +109,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Check permissions, paths, OpenCode bridge, voices and models
+    /// Check permissions, paths, model gateway, voices and models
     Doctor {
         #[arg(long)]
         json: bool,
@@ -292,7 +292,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 desktop_dir,
                 icon_dir,
             })?;
-            println!("Installed Ann Freefall-Flash:");
+            println!("Installed Ann Voice Agent:");
             println!("  CLI:     {}", report.binary.display());
             if let Some(ui) = &report.ui_binary {
                 println!("  UI:      {}", ui.display());
@@ -305,7 +305,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
         Commands::Uninstall => {
             let removed = install::uninstall(&InstallOptions::default())?;
             if removed.is_empty() {
-                println!("Nothing installed for Ann Freefall-Flash.");
+                println!("Nothing installed for Ann Voice Agent.");
             } else {
                 for path in removed {
                     println!("Removed {}", path.display());
@@ -367,8 +367,8 @@ fn cmd_doctor(cfg: &Config, json: bool) -> Result<i32> {
     if json {
         println!("{}", serde_json::to_string_pretty(&checks)?);
     } else {
-        println!("Ann Freefall-Flash doctor");
-        println!("  model: {}", cfg.selected_model().label);
+        println!("Ann Voice Agent doctor");
+        println!("  model: {}", cfg.model_label());
         println!();
         print_checks(&checks);
     }
@@ -559,12 +559,10 @@ fn cmd_voice(
     let mut store = open_session_store(&cfg)?;
     let mut session_id = None;
     let mut opts = TaskOptions::from_config(&cfg);
-    println!(
-        "Ann Freefall-Flash Voice ready. Enter starts recording; Enter again stops. Ctrl+C exits."
-    );
+    println!("Ann Voice Agent ready. Enter starts recording; Enter again stops. Ctrl+C exits.");
     println!(
         "Model: {} | Mode: {}{}",
-        cfg.selected_model().label,
+        cfg.model_label(),
         opts.mode,
         opts.private_app
             .as_ref()
@@ -1112,7 +1110,7 @@ fn execute_task(
         prompt,
         source,
         preset.id,
-        preset.label,
+        &engine.config().model_label(),
         &opts.mode,
         opts.private_app.as_deref(),
         opts.fake,
@@ -1161,10 +1159,10 @@ fn println_task_result(result: &TaskResult) {
 
 fn print_banner(cfg: &Config, store: &SessionStore, active: Option<&str>) {
     let preset = cfg.selected_model();
-    println!("Ann Freefall-Flash — talk, it clicks.");
+    println!("Ann Voice Agent — talk, it clicks.");
     println!(
         "Model: {} ({}) · Mode: {}{}{}",
-        preset.label,
+        cfg.model_label(),
         preset.id,
         cfg.mode,
         cfg.private_app
@@ -1188,11 +1186,7 @@ fn print_banner(cfg: &Config, store: &SessionStore, active: Option<&str>) {
 }
 
 fn print_status(cfg: &Config, engine: &Engine, opts: &TaskOptions, session: Option<&str>) {
-    println!(
-        "Model:    {} ({})",
-        cfg.selected_model().label,
-        opts.model_id
-    );
+    println!("Model:    {} ({})", cfg.model_label(), opts.model_id);
     println!(
         "Mode:     {}{}",
         opts.mode,
@@ -1255,7 +1249,7 @@ Models, mode & session:
   /history, /export [file]     show or export the active session
 
 Setup & diagnostics:
-  /doctor                      check paths, OpenCode login, bridge, voice, model
+  /doctor                      check paths, model provider, gateway, voice, model
   /config [show|set k v]       inspect or update configuration
   /install, /ui, /voice        install launcher, open desktop UI, standalone voice
   /help, /quit                 this help or exit"

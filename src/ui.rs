@@ -1,9 +1,9 @@
-//! Ann Freefall-Flash desktop UI (egui/eframe).
+//! Ann Voice Agent desktop UI (egui/eframe).
 //!
-//! Mirrors the Harness UI architecture: a persistent config, shared engine,
-//! model presets, session store and diagnostics rendered through a themed
-//! sidebar + central page layout. The Voice page is the Skydive-style
-//! push-to-talk surface: speak once, transcribe locally, and let Freefall act.
+//! A native voice-first workspace sharing one persistent config, engine,
+//! model catalog, session store and diagnostics between CLI and UI. The Voice
+//! page is a push-to-talk surface: speak, transcribe locally, then let the
+//! configured desktop runtime act in the chosen safety mode.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -27,7 +27,7 @@ use crate::voice::{FileRemovalGuard, Recording};
 
 const ORANGE: Color32 = Color32::from_rgb(0xff, 0x7a, 0x45);
 
-const APP_ICON_PNG: &[u8] = include_bytes!("../assets/ann-freefall-flash.png");
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/ann-voice-agent.png");
 
 fn load_icon_data() -> Option<egui::IconData> {
     let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
@@ -43,18 +43,14 @@ fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
     let size = [img.width() as usize, img.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-    Some(ctx.load_texture(
-        "ann-freefall-flash-logo",
-        color,
-        egui::TextureOptions::LINEAR,
-    ))
+    Some(ctx.load_texture("ann-voice-agent-logo", color, egui::TextureOptions::LINEAR))
 }
 
 pub fn run(config: Config) -> Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1220.0, 820.0])
         .with_min_inner_size([940.0, 640.0])
-        .with_title("Ann Freefall-Flash");
+        .with_title("Ann Voice Agent");
     if let Some(icon) = load_icon_data() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -67,7 +63,7 @@ pub fn run(config: Config) -> Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Ann Freefall-Flash",
+        "Ann Voice Agent",
         options,
         Box::new(move |cc| {
             let app = UiApp::new(cc, config);
@@ -355,15 +351,11 @@ fn notify_done(result: &TaskResult) {
         .replace('&', "&amp;")
         .replace('<', "&lt;");
     let mut cmd = std::process::Command::new("notify-send");
-    cmd.args([
-        "--app-name=Ann Freefall-Flash",
-        "--icon=ann-freefall-flash",
-        "--",
-    ])
-    .args([title, &text])
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null());
+    cmd.args(["--app-name=Ann Voice Agent", "--icon=ann-voice-agent", "--"])
+        .args([title, &text])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     let _ = cmd.status();
 }
 
@@ -486,7 +478,10 @@ struct SettingsDraft {
     whisper_language: String,
     theme: String,
     apprun: String,
-    opencode_bin: String,
+    provider_label: String,
+    provider_base_url: String,
+    provider_model: String,
+    provider_api_key: String,
     whisper_binary: String,
     whisper_model: String,
     recorder: String,
@@ -507,12 +502,10 @@ impl SettingsDraft {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            opencode_bin: cfg
-                .opencode
-                .bin
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
+            provider_label: cfg.provider.label.clone(),
+            provider_base_url: cfg.provider.base_url.clone(),
+            provider_model: cfg.provider.model.clone(),
+            provider_api_key: cfg.provider.api_key.clone().unwrap_or_default(),
             whisper_binary: cfg.whisper.binary.display().to_string(),
             whisper_model: cfg.whisper.model.display().to_string(),
             recorder: cfg.recorder.display().to_string(),
@@ -906,7 +899,7 @@ impl UiApp {
             &prompt,
             source,
             preset.id,
-            preset.label,
+            &self.config.model_label(),
             &opts.mode,
             opts.private_app.as_deref(),
             opts.fake,
@@ -1224,7 +1217,7 @@ impl UiApp {
             };
             let limits = format!(
                 "It takes up to 10 minutes and {DRIVE_MAX_STEPS} steps. Each step sends a picture of your screen to {} and is one model request.",
-                find_model_preset(&self.model_id).map_or("the model", |p| p.label)
+                self.config.model_label()
             );
             for line in [
                 "Freefall will use your real mouse and keyboard. It can click and type in any window until this request ends. Close anything private first.",
@@ -1507,7 +1500,7 @@ impl UiApp {
             );
             ui.add_space(-4.0);
             ui.label(
-                RichText::new("Freefall-Flash")
+                RichText::new("Voice Agent")
                     .font(FontId::proportional(18.0))
                     .color(ORANGE),
             );
@@ -1542,18 +1535,16 @@ impl UiApp {
                     let _ = self.config.save();
                 }
                 ui.add_space(4.0);
-                let model_label = find_model_preset(&self.model_id)
-                    .map(|p| p.label)
-                    .unwrap_or("Model");
-                pill(ui, t, model_label, Some(t.accent));
+                let model_label = self.config.model_label();
+                pill(ui, t, &model_label, Some(t.accent));
                 let bridge_ok = self.engine.bridge_status().is_some();
                 pill(
                     ui,
                     t,
                     if bridge_ok {
-                        "OpenCode bridge ready"
+                        "Model gateway ready"
                     } else {
-                        "Bridge lazy"
+                        "Gateway lazy"
                     },
                     Some(if bridge_ok { t.ok } else { t.text3 }),
                 );
@@ -1616,7 +1607,7 @@ impl UiApp {
         let nav = [
             (Page::Voice, "Voice", "Talk or type a request"),
             (Page::History, "History", "Saved sessions"),
-            (Page::Models, "Models", "DeepSeek & local"),
+            (Page::Models, "Models", "Providers & local"),
             (Page::Diagnostics, "Diagnostics", "Paths and health"),
             (Page::Settings, "Settings", "Engine and voice"),
         ];
@@ -1724,7 +1715,7 @@ impl UiApp {
             ui.add_space(2.0);
             ui.label(
                 RichText::new(format!(
-                    "v{} · OpenCode + Freefall",
+                    "v{} · Vendor-neutral model gateway + desktop runtime",
                     env!("CARGO_PKG_VERSION")
                 ))
                 .font(FontId::proportional(11.0))
@@ -1786,7 +1777,7 @@ impl UiApp {
                     ui.label(RichText::new("Talk, it clicks.").font(FontId::proportional(34.0)).strong().color(t.text));
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new("Ann Freefall-Flash")
+                        RichText::new("Ann Voice Agent")
                             .font(FontId::proportional(13.5))
                             .strong()
                             .color(ORANGE),
@@ -1794,14 +1785,14 @@ impl UiApp {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Press SPACE or tap the mic to start and stop, say what you want, and Ann Freefall-Flash handles the rest.",
+                            "Press SPACE or tap the mic to start and stop, say what you want, and Ann Voice Agent handles the rest.",
                         )
                         .font(FontId::proportional(14.5))
                         .color(t.text2),
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Voice is transcribed on this device · screen work runs through Freefall")
+                        RichText::new("Voice is transcribed on this device · desktop actions run through the configured runtime")
                             .font(FontId::proportional(12.0))
                             .color(t.text3),
                     );
@@ -1968,9 +1959,7 @@ impl UiApp {
                             .color(t.text3),
                     );
                 }
-                let current_label = find_model_preset(&self.model_id)
-                    .map(|p| p.label)
-                    .unwrap_or("Select model");
+                let current_label = self.config.model_label();
                 egui::ComboBox::from_id_salt(if compact {
                     "model-compact"
                 } else {
@@ -2106,7 +2095,7 @@ impl UiApp {
                     let hint = if hero {
                         "Or type what you want done…"
                     } else {
-                        "Message Ann Freefall-Flash…"
+                        "Message Ann Voice Agent…"
                     };
                     let edit_w =
                         (ui.available_width() - if running { 99.0 } else { 86.0 }).max(120.0);
@@ -2411,7 +2400,7 @@ impl UiApp {
                     ui.set_width(content_w);
                     ui.label(RichText::new("Models").font(FontId::proportional(24.0)).strong().color(t.text));
                     ui.label(
-                        RichText::new("Pick the planner the Freefall brain uses. OpenCode Go, OpenCode and Sarvam AI models are routed through the local OpenCode bridge; local Ollama presets talk to Ollama directly.")
+                        RichText::new("Pick any built-in provider preset or Custom provider. Hosted and custom OpenAI-compatible models route through the local model gateway; local Ollama presets talk to Ollama directly.")
                             .font(FontId::proportional(13.0))
                             .color(t.text2),
                     );
@@ -2422,7 +2411,7 @@ impl UiApp {
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Tip: switching models takes effect on the next task. The managed Freefall brain restarts with the selected model automatically.")
+                        RichText::new("Tip: switching models takes effect on the next task. The managed desktop brain restarts with the selected model automatically. Configure Custom provider credentials under Settings → Model provider or ANN_* environment variables.")
                             .font(FontId::proportional(12.0))
                             .color(t.text3),
                     );
@@ -2458,7 +2447,7 @@ impl UiApp {
                         ui.vertical(|ui| {
                             ui.label(RichText::new("Diagnostics").font(FontId::proportional(24.0)).strong().color(t.text));
                             ui.label(
-                                RichText::new("OpenCode login, bridge, Freefall runtime, local Whisper and the selected model.")
+                                RichText::new("Model provider, local gateway, desktop runtime, Whisper and the selected model.")
                                     .font(FontId::proportional(13.0))
                                     .color(t.text2),
                             );
@@ -2654,7 +2643,7 @@ impl UiApp {
                             field_row(
                                 ui,
                                 t,
-                                "OpenCode bridge port",
+                                "Model gateway port",
                                 &mut self.draft.bridge_port,
                                 120.0,
                             );
@@ -2697,9 +2686,21 @@ impl UiApp {
                         });
                         ui.add_space(10.0);
 
-                        section(ui, t, "Engine paths", |ui| {
+                        section(ui, t, "Model provider (Custom preset)", |ui| {
+                            ui.label(
+                                RichText::new("Works with any OpenAI-compatible endpoint. Used when the selected model is Custom provider.")
+                                    .font(FontId::proportional(12.0))
+                                    .color(t.text3),
+                            );
+                            field_row(ui, t, "Base URL", &mut self.draft.provider_base_url, 420.0);
+                            field_row(ui, t, "Model id", &mut self.draft.provider_model, 420.0);
+                            field_row(ui, t, "Provider label", &mut self.draft.provider_label, 420.0);
+                            field_row(ui, t, "API key", &mut self.draft.provider_api_key, 420.0);
+                        });
+                        ui.add_space(10.0);
+
+                        section(ui, t, "Desktop runtime paths", |ui| {
                             field_row(ui, t, "Freefall AppRun", &mut self.draft.apprun, 520.0);
-                            field_row(ui, t, "OpenCode CLI", &mut self.draft.opencode_bin, 520.0);
                             field_row(
                                 ui,
                                 t,
@@ -2834,7 +2835,14 @@ impl UiApp {
             _ => "dark".into(),
         };
         cfg.freefall.apprun = non_empty_path(&self.draft.apprun);
-        cfg.opencode.bin = non_empty_path(&self.draft.opencode_bin);
+        cfg.provider.label = self.draft.provider_label.trim().to_string();
+        cfg.provider.base_url = self.draft.provider_base_url.trim().to_string();
+        cfg.provider.model = self.draft.provider_model.trim().to_string();
+        cfg.provider.api_key = if self.draft.provider_api_key.trim().is_empty() {
+            None
+        } else {
+            Some(self.draft.provider_api_key.trim().to_string())
+        };
         cfg.whisper.binary = PathBuf::from(self.draft.whisper_binary.trim());
         cfg.whisper.model = PathBuf::from(self.draft.whisper_model.trim());
         cfg.recorder = PathBuf::from(self.draft.recorder.trim());
@@ -3054,7 +3062,7 @@ fn render_turn(ui: &mut Ui, t: &Theme, turn: &Turn) {
                 let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                 ui.painter().circle_filled(dot.center(), 5.0, status_color);
                 ui.label(
-                    RichText::new("Ann Freefall-Flash")
+                    RichText::new("Ann Voice Agent")
                         .font(FontId::proportional(13.5))
                         .strong()
                         .color(t.text),
@@ -3370,14 +3378,12 @@ shutil.copyfile(os.environ["FF_TEST_WAV"],sys.argv[-1])
 signal.pause()
 "#,
         );
-        cfg.opencode.bin = Some(script(
-            "test-planner",
-            r#"#!/usr/bin/python3
-import json,sys
-sys.stdin.read()
-print(json.dumps({'type':'text','part':{'text':'done "QA complete"'}}))
-"#,
-        ));
+        // This opt-in integration test expects a running OpenAI-compatible
+        // endpoint configured through ANN_BASE_URL / ANN_MODEL (or config).
+        cfg.model = "custom".into();
+        cfg.provider.base_url = std::env::var("ANN_BASE_URL").unwrap_or_default();
+        cfg.provider.model = std::env::var("ANN_MODEL").unwrap_or_else(|_| "mock-planner".into());
+        cfg.provider.api_key = std::env::var("ANN_API_KEY").ok();
         let ctx = egui::Context::default();
         let mut app = UiApp::from_context(&ctx, cfg);
         let wait = |app: &mut UiApp, ready: fn(&UiApp) -> bool| {

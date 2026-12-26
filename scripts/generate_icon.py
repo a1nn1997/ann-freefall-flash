@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the Ann Freefall-Flash app icon (camera wearing sunglasses + flash)."""
+"""Generate the Ann Voice Agent app icon (camera wearing sunglasses + flash)."""
 from pathlib import Path
 import math
 import numpy as np
@@ -7,7 +7,7 @@ from PIL import Image, ImageDraw, ImageFilter
 
 S = 2048  # working canvas (4x the 512px output)
 OUT = 512
-OUT_PATH = Path(__file__).resolve().parent.parent / "assets" / "ann-freefall-flash.png"
+OUT_PATH = Path(__file__).resolve().parent.parent / "assets" / "ann-voice-agent.png"
 
 
 def lerp(c1, c2, t):

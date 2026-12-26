@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Ann Freefall-Flash and install it as a local Linux app for the current user.
+# Build Ann Voice Agent and install it as a local Linux app for the current user.
 #
 #   scripts/install.sh              build release with the desktop UI (default) and install
 #   scripts/install.sh --no-ui      build only the CLI (no X11/Wayland/GL needed)
@@ -31,7 +31,7 @@ for arg in "$@"; do
 done
 
 if [[ "$BUILD" == 1 ]]; then
-  echo "==> Building Ann Freefall-Flash ($PROFILE$([[ "$UI" == 1 ]] && echo ', desktop UI' || echo ', headless'))"
+  echo "==> Building Ann Voice Agent ($PROFILE$([[ "$UI" == 1 ]] && echo ', desktop UI' || echo ', headless'))"
   if [[ "$PROFILE" == "release" ]]; then
     if [[ "$UI" == 1 ]]; then
       cargo build --release
@@ -58,12 +58,12 @@ if [[ "$TERMINAL" == 1 ]]; then
   INSTALL_ARGS+=(--terminal)
 fi
 
-echo "==> Installing Ann Freefall-Flash into ~/.local (binaries, application launcher, icon)"
+echo "==> Installing Ann Voice Agent into ~/.local (binaries, application launcher, icon)"
 "$BIN" "${INSTALL_ARGS[@]}"
 
 if [[ "$UI" == 1 && "$TERMINAL" == 0 ]]; then
-  echo "The launcher opens the Ann Freefall-Flash desktop window; run 'freefall-ui' (or 'flashfreefall ui') from a terminal."
+  echo "The launcher opens the Ann Voice Agent desktop window; run 'freefall-ui' (or 'flashfreefall ui') from a terminal."
 else
-  echo "The launcher opens the interactive Ann Freefall-Flash CLI in your terminal."
+  echo "The launcher opens the interactive Ann Voice Agent CLI in your terminal."
 fi
 echo "Tip: make sure ~/.local/bin is on your PATH to run 'flashfreefall' or 'freefall-ui'."

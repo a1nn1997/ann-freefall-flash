@@ -1,9 +1,14 @@
 [package]
-name = "flash-freefall"
-version = "0.1.0"
+name = "ann-voice-agent"
+version = "0.2.0"
 edition = "2021"
-description = "Ann Freefall-Flash — voice-first desktop agent UI and Rust CLI built on Freefall and OpenCode/DeepSeek"
+description = "Ann Voice Agent: vendor-neutral voice-first desktop agent CLI and native UI with an OpenAI-compatible model gateway"
 license = "MIT"
+repository = "https://github.com/a1nn1997/ann-freefall-flash"
+homepage = "https://github.com/a1nn1997/ann-freefall-flash"
+readme = "README.md"
+keywords = ["voice-agent", "desktop-automation", "openai-compatible", "llm", "rust"]
+categories = ["command-line-utilities", "gui"]
 default-run = "flashfreefall"
 
 [lib]

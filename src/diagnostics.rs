@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::bridge::resolve_opencode_bin;
 use crate::config::{home_dir, Config};
 use crate::engine::Engine;
 use crate::model_presets::PresetProvider;
@@ -76,91 +75,78 @@ impl Engine {
             format!(
                 "{} · model {} · mode {}{}",
                 cfg.config_file_path().display(),
-                preset.label,
+                cfg.model_label(),
                 cfg.mode,
                 if cfg.fake { " · fake demo" } else { "" }
             ),
         ));
 
-        // OpenCode CLI and login.
-        match resolve_opencode_bin(&cfg.opencode) {
-            Some(path) => {
-                let version = Command::new(&path)
-                    .arg("--version")
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output()
-                    .ok()
-                    .and_then(|o| {
-                        if o.status.success() {
-                            Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
-                        } else {
-                            None
-                        }
-                    })
-                    .filter(|v| !v.is_empty());
-                checks.push(Check::new(
-                    "opencode",
-                    "OpenCode CLI",
-                    CheckStatus::Ok,
-                    match version {
-                        Some(v) => format!("{} ({v})", path.display()),
-                        None => path.display().to_string(),
-                    },
-                ));
-                let auth = Command::new(&path)
-                    .args(["auth", "list"])
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output();
-                match auth {
-                    Ok(out) if out.status.success() => {
-                        let text = format!(
-                            "{}{}",
-                            String::from_utf8_lossy(&out.stdout),
-                            String::from_utf8_lossy(&out.stderr)
-                        );
-                        let lower = text.to_ascii_lowercase();
-                        if lower.contains("opencode") && lower.contains("stored") {
-                            checks.push(Check::new(
-                                "opencode-auth",
-                                "OpenCode login",
-                                CheckStatus::Ok,
-                                "OpenCode credentials are stored (opencode auth list)",
-                            ));
-                        } else if lower.contains("opencode") {
-                            checks.push(Check::new(
-                                "opencode-auth",
-                                "OpenCode login",
-                                CheckStatus::Warn,
-                                "OpenCode entry found; verify with `opencode auth list`",
-                            ));
-                        } else {
-                            checks.push(Check::new(
-                                "opencode-auth",
-                                "OpenCode login",
-                                CheckStatus::Fail,
-                                "No stored OpenCode login. Run `opencode auth login`.",
-                            ));
-                        }
-                    }
-                    _ => checks.push(Check::new(
-                        "opencode-auth",
-                        "OpenCode login",
-                        CheckStatus::Warn,
-                        "Could not run `opencode auth list`",
-                    )),
+        // Model provider configuration (vendor-neutral).
+        let provider_label = cfg.model_label();
+        let provider_base = cfg.provider_base_url();
+        let provider_key = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        };
+        let (p_status, p_detail) = match preset.provider {
+            PresetProvider::Custom => {
+                if provider_base.trim().is_empty() || cfg.provider.model.trim().is_empty() {
+                    (
+                        CheckStatus::Fail,
+                        "Custom provider needs a base URL and model id (Settings → Model provider, provider.base_url/model, or ANN_BASE_URL + ANN_MODEL)".to_string(),
+                    )
+                } else {
+                    let key = if provider_key("ANN_API_KEY")
+                        || cfg
+                            .provider
+                            .api_key
+                            .as_deref()
+                            .map(|v| !v.trim().is_empty())
+                            .unwrap_or(false)
+                    {
+                        "API key configured"
+                    } else {
+                        "no API key (fine for local endpoints)"
+                    };
+                    (
+                        CheckStatus::Ok,
+                        format!(
+                            "{} · {provider_base} · model {} · {key}",
+                            provider_label, cfg.provider.model
+                        ),
+                    )
                 }
             }
-            None => checks.push(Check::new(
-                "opencode",
-                "OpenCode CLI",
-                CheckStatus::Fail,
-                "Not found. Install OpenCode or set opencode.bin / OPENCODE_BIN.",
-            )),
-        }
+            PresetProvider::OpenCodeGo | PresetProvider::OpenCode => (
+                if provider_key("OPENCODE_API_KEY") {
+                    CheckStatus::Ok
+                } else {
+                    CheckStatus::Warn
+                },
+                format!(
+                    "{provider_label} · {provider_base} · set OPENCODE_API_KEY for hosted requests"
+                ),
+            ),
+            PresetProvider::Sarvam => (
+                if provider_key("SARVAM_API_KEY") {
+                    CheckStatus::Ok
+                } else {
+                    CheckStatus::Warn
+                },
+                format!(
+                    "{provider_label} · {provider_base} · set SARVAM_API_KEY for hosted requests"
+                ),
+            ),
+            PresetProvider::Ollama => (
+                CheckStatus::Ok,
+                format!("{provider_label} · local Ollama at {provider_base}"),
+            ),
+        };
+        checks.push(Check::new("provider", "Model provider", p_status, p_detail));
 
-        // Local OpenCode bridge.
+        // Local vendor-neutral model gateway.
         let bridge_result = self.ensure_bridge();
         match bridge_result {
             Ok(info) => {
@@ -194,7 +180,7 @@ impl Engine {
                 }
                 checks.push(Check::new(
                     "bridge",
-                    "OpenCode bridge",
+                    "Model gateway",
                     if ok {
                         CheckStatus::Ok
                     } else {
@@ -205,7 +191,7 @@ impl Engine {
             }
             Err(err) => checks.push(Check::new(
                 "bridge",
-                "OpenCode bridge",
+                "Model gateway",
                 if preset.provider.uses_bridge() {
                     CheckStatus::Fail
                 } else {
@@ -288,7 +274,7 @@ impl Engine {
                 CheckStatus::Ok,
                 format!(
                     "Managed brain running on 127.0.0.1:{port} ({})",
-                    preset.label
+                    provider_label
                 ),
             )),
             None => checks.push(Check::new(
@@ -377,9 +363,10 @@ impl Engine {
 
         // Model availability.
         match preset.provider {
-            PresetProvider::OpenCodeGo | PresetProvider::OpenCode | PresetProvider::Sarvam => {
-                let ok =
-                    resolve_opencode_bin(&cfg.opencode).is_some() && self.bridge_status().is_some();
+            PresetProvider::Custom => {
+                let ok = !cfg.provider.base_url.trim().is_empty()
+                    && !cfg.provider.model.trim().is_empty()
+                    && self.bridge_status().is_some();
                 checks.push(Check::new(
                     "model",
                     "Selected model",
@@ -388,7 +375,31 @@ impl Engine {
                     } else {
                         CheckStatus::Warn
                     },
-                    format!("{} — deploy via OpenCode bridge", preset.label),
+                    if ok {
+                        format!(
+                            "{} — routed through the local model gateway to {}",
+                            cfg.model_label(),
+                            cfg.provider.base_url
+                        )
+                    } else {
+                        "Configure the custom provider base URL and model id".into()
+                    },
+                ));
+            }
+            PresetProvider::OpenCodeGo | PresetProvider::OpenCode | PresetProvider::Sarvam => {
+                let ok = self.bridge_status().is_some();
+                checks.push(Check::new(
+                    "model",
+                    "Selected model",
+                    if ok {
+                        CheckStatus::Ok
+                    } else {
+                        CheckStatus::Warn
+                    },
+                    format!(
+                        "{} — routed through the local model gateway",
+                        provider_label
+                    ),
                 ));
             }
             PresetProvider::Ollama => {
@@ -410,9 +421,9 @@ impl Engine {
                         CheckStatus::Warn
                     },
                     if reachable {
-                        format!("{} — Ollama reachable at {url}", preset.label)
+                        format!("{} — Ollama reachable at {url}", provider_label)
                     } else {
-                        format!("{} — start `ollama serve` at {url}", preset.label)
+                        format!("{} — start `ollama serve` at {url}", provider_label)
                     },
                 ));
             }

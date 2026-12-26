@@ -1,4 +1,4 @@
-//! Linux desktop installation for Ann Freefall-Flash.
+//! Linux desktop installation for Ann Voice Agent.
 
 use std::path::{Path, PathBuf};
 
@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{home_dir, xdg_data_home};
 
-const ICON_PNG: &[u8] = include_bytes!("../assets/ann-freefall-flash.png");
-const DESKTOP_FILE_NAME: &str = "ann-freefall-flash.desktop";
-const LEGACY_DESKTOP_FILE_NAME: &str = "flash-freefall.desktop";
-const APP_NAME: &str = "Ann Freefall-Flash";
-const ICON_NAME: &str = "ann-freefall-flash";
+const ICON_PNG: &[u8] = include_bytes!("../assets/ann-voice-agent.png");
+const DESKTOP_FILE_NAME: &str = "ann-voice-agent.desktop";
+const LEGACY_DESKTOP_FILE_NAMES: &[&str] =
+    &["flash-freefall.desktop", "ann-freefall-flash.desktop"];
+const APP_NAME: &str = "Ann Voice Agent";
+const ICON_NAME: &str = "ann-voice-agent";
 
 #[derive(Debug, Clone, Default)]
 pub struct InstallOptions {
@@ -84,12 +85,12 @@ pub fn desktop_entry(binary: &Path, use_ui: bool, terminal: bool) -> String {
          Version=1.0\n\
          Name={APP_NAME}\n\
          GenericName=Voice Desktop Agent\n\
-         Comment=Talk, it clicks — voice-first Freefall desktop agent with OpenCode/DeepSeek models\n\
+         Comment=Talk, it clicks — vendor-neutral voice-first desktop agent with OpenAI-compatible models\n\
          Exec={exec}\n\
          Icon={ICON_NAME}\n\
          Terminal={terminal_flag}\n\
          Categories=Utility;Accessibility;\n\
-         Keywords=voice;freefall;skydive;agent;desktop;deepseek;opencode;\n\
+         Keywords=voice;agent;desktop;automation;openai-compatible;ollama;\n\
          StartupNotify=false\n\
          StartupWMClass=freefall-ui\n"
     )
@@ -222,10 +223,16 @@ pub fn install(opts: &InstallOptions) -> Result<InstallReport> {
     let icon = icon_dir.join(format!("{ICON_NAME}.png"));
     std::fs::write(&icon, ICON_PNG)?;
 
-    // Clean up the previous Ann Freefall-Flash launcher/icon if present.
-    let _ = std::fs::remove_file(desktop_dir.join(LEGACY_DESKTOP_FILE_NAME));
-    let legacy_icon = xdg_data_home().join("icons/hicolor/scalable/apps/flash-freefall.svg");
-    let _ = std::fs::remove_file(legacy_icon);
+    // Clean up previous launcher names/icons if present.
+    for legacy in LEGACY_DESKTOP_FILE_NAMES {
+        let _ = std::fs::remove_file(desktop_dir.join(legacy));
+    }
+    for legacy_icon in [
+        xdg_data_home().join("icons/hicolor/scalable/apps/flash-freefall.svg"),
+        icon_dir.join("ann-freefall-flash.png"),
+    ] {
+        let _ = std::fs::remove_file(legacy_icon);
+    }
 
     // Best-effort launcher database refresh.
     let _ = std::process::Command::new("update-desktop-database")
@@ -249,8 +256,10 @@ pub fn uninstall(opts: &InstallOptions) -> Result<Vec<PathBuf>> {
     let icon_dir = opts.icon_dir.clone().unwrap_or_else(default_icon_dir);
     let targets = [
         desktop_dir.join(DESKTOP_FILE_NAME),
-        desktop_dir.join(LEGACY_DESKTOP_FILE_NAME),
+        desktop_dir.join(LEGACY_DESKTOP_FILE_NAMES[0]),
+        desktop_dir.join(LEGACY_DESKTOP_FILE_NAMES[1]),
         icon_dir.join(format!("{ICON_NAME}.png")),
+        icon_dir.join("ann-freefall-flash.png"),
         xdg_data_home().join("icons/hicolor/scalable/apps/flash-freefall.svg"),
         bin_dir.join(exe_name("flashfreefall")),
         bin_dir.join(exe_name("freefall-ui")),
@@ -278,9 +287,9 @@ mod tests {
     #[test]
     fn desktop_entry_variants() {
         let gui = desktop_entry(Path::new("/home/me/.local/bin/freefall-ui"), false, false);
-        assert!(gui.contains("Name=Ann Freefall-Flash\n"));
+        assert!(gui.contains("Name=Ann Voice Agent\n"));
         assert!(gui.contains("Exec=/home/me/.local/bin/freefall-ui\n"));
-        assert!(gui.contains("Icon=ann-freefall-flash\n"));
+        assert!(gui.contains("Icon=ann-voice-agent\n"));
         assert!(gui.contains("Terminal=false\n"));
         let term = desktop_entry(Path::new("/home/me/.local/bin/flashfreefall"), false, true);
         assert!(term.contains("Terminal=true\n"));

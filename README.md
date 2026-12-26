@@ -1,151 +1,144 @@
-# Ann Freefall-Flash
+# Ann Voice Agent
 
-**Ann Freefall-Flash** is a voice-first desktop agent UI and full Rust CLI built on
-[Freefall](https://github.com/walidboulanouar/freefall) and OpenCode/DeepSeek,
-using the same architecture as **Ann Harness**:
+**A vendor-neutral, voice-first desktop agent: native Linux UI, Rust CLI and a local OpenAI-compatible model gateway.**
 
-- a native **egui/eframe desktop window** (`freefall-ui` / `flashfreefall ui`)
-- a shared **Rust CLI** (`flashfreefall`) with a slash-command REPL, one-shot
-  `run`, push-to-talk `voice`, sessions, models, doctor and config commands
-- one persistent **JSON config** used by both CLI and UI
-- selectable **model presets** shared with Harness:
-  - **DeepSeek V4.1 Flash 1214 Fast** (`deepseek-flash-fast`)
-  - **DeepSeek V4.1 Flash 1214** (`deepseek-flash`)
-  - every model from `opencode models`: **OpenCode Go** (34), **OpenCode** (9),
-    **Sarvam AI** (9), and local **Ollama** (`qwen`, `gemma`, `phi`, `qwen3:0.6b`)
-- a locally managed **OpenCode bridge** (OpenAI-compatible Chat Completions on
-  loopback) that routes every non-Ollama preset through the installed OpenCode CLI
-- a locally managed **Freefall brain + Linux client** per task, on an isolated
-  loopback port
-- on-device **voice transcription** with the local Whisper server (same model
-  and server used by Freefall Voice) and `pw-record` microphone capture
-- persistent **sessions/history**, a Diagnostics (`doctor`) surface, and a
-  Linux desktop launcher installer
+Ann Voice Agent lets you speak or type a request, transcribes speech on-device, and runs the request through the model provider you choose. It works with any OpenAI-compatible endpoint: hosted providers, self-hosted gateways, OpenRouter, Groq, Together, DeepSeek, Sarvam AI, OpenCode, Ollama, llama.cpp or vLLM. No model vendor and no external agent CLI is required.
 
-It turns the original terminal-only `freefall-voice` workflow into a
-Skydive-style experience: open the window, tap the mic (or press **Space**) and
-speak once. The request is transcribed locally. Requests that only ask to open
-websites or installed apps are carried out by this app after you confirm; the
-rest goes to Freefall.
+The repository URL and executable names (`flashfreefall`, `freefall-ui`) are kept for continuity with earlier releases; the product is now presented and configured as **Ann Voice Agent**.
+
+## What it does
+
+- **Talk or type naturally**: the native desktop window and CLI share one engine, one config and one session history.
+- **Bring any model**: use the `Custom provider` preset with any OpenAI-compatible `base_url`, `model` and optional API key, or pick one of the built-in convenience presets. Local Ollama is the vendor-neutral default.
+- **Universal loopback gateway**: the desktop runtime talks to a token-protected local `/v1/models` and `/v1/chat/completions` gateway. The gateway forwards requests to the configured upstream provider and streams results back in standard OpenAI chunks.
+- **Local voice**: push-to-talk recording uses PipeWire and an on-device Whisper server. Audio never leaves the machine.
+- **Safe desktop actions**: requests run through an installed Freefall-compatible desktop runtime in `dry-run`, `guide`, `background` or `drive` mode. Drive asks every time, is never saved, shows a stop control, and has time and step limits.
+- **Direct requests without a model**: simple "open Gmail and LinkedIn" or "open calculator" commands are handled after confirmation and use zero model requests.
+- **Inspectable**: diagnostics page, structured logs, session history, JSON export, token-protected gateway and explicit provider settings.
 
 ## Architecture
 
 ```
  freefall-ui (egui)        flashfreefall CLI
       │                         │
-      └───────┬─────────────────┘
-              ▼
-        shared Engine
-        ├── Config (~/.config/freefall-ui/config.json)
-        ├── SessionStore (~/.local/share/freefall-ui/sessions.json)
-        ├── OpenCode bridge  (127.0.0.1:<bridge_port>/v1, bearer token)
-        │     └── opencode --standalone run --agent freefall-bridge
-        │           --model opencode-go/deepseek-v4.1-flash[-fast]
-        ├── Freefall brain   (AppRun brain --config <generated> --port <free>)
-        │     └── provider = openai-compatible:opencode-go/<model>
-        │         or      = ollama:<model>
-        ├── Freefall Linux client (AppRun client --brain ws://... --text ...)
-        └── Whisper server   (local, 127.0.0.1:<ephemeral>/v1)
-              └── pw-record → WAV → POST /v1/audio/transcriptions
+      └───────────┬─────────────┘
+                  ▼
+             shared Engine
+             ├── Config and SessionStore (JSON)
+             ├── Local Model Gateway (127.0.0.1, bearer token)
+             │     ├── GET  /v1/models
+             │     └── POST /v1/chat/completions
+             │           ├── built-in presets
+             │           └── Custom provider / any OpenAI-compatible endpoint
+             ├── Voice pipeline (pw-record → local Whisper server)
+             └── Desktop Runtime Adapter
+                   ├── Freefall brain + Linux client (vendored separately)
+                   └── modes: dry-run / guide / background / drive
 ```
 
-The engine lives in `src/engine.rs` and is shared by the CLI and UI. The UI
-never talks to Freefall directly; every page and command goes through the same
-persisted config, engine, model catalog and session store, so CLI edits and UI
-edits stay in sync.
+The model gateway is independent of the desktop action backend. Hosted providers receive HTTP requests directly from the gateway; local Ollama presets can talk to Ollama directly. The gateway listens on loopback only and requires a per-run random bearer token known only to the managed runtime process.
 
-## What it can and cannot do
+## Install and build
 
-| Request | What happens |
-| --- | --- |
-| "open gmail and linkedin in chrome", "open github.com", "search for train times", "open calculator" | Shows the exact list, and opens it when you press **Open**. No model is used and no screen is shared. Works in every mode except fake demo. |
-| Anything else, **Dry run** or **Guide** | Freefall plans or explains the steps. Nothing changes; the result says *Simulated - nothing was changed*. In Dry run, a request for something to be done first asks whether to do it for real, which is Drive for that one request. |
-| Anything else, **Background** | Freefall can press and fill labelled controls in one app that is already open. |
-| Anything else, **Drive** | Freefall uses your real mouse and keyboard, in any window, after you allow that one request. |
-
-**Drive** asks every time, is never saved as the default mode, and shows a small
-red window with **Stop** while it runs. The stop shortcut works too: Esc twice on
-X11, Ctrl+Super+Esc on Wayland (your desktop asks you to confirm it). Every stop lets
-go of held keys and mouse buttons. A run ends after 10 minutes or 30 model
-requests, and a notification says how it went. Freefall presses Enter and Space
-by itself when its check rates the step low risk; for other steps the check wants
-confirmed, a notification asks: **Allow**, **Allow all clicks** or **Stop**. On GNOME, switch on **Allow Remote Interaction** in the
-desktop's dialog. It needs a Freefall client with `--ask`, and is tested
-on X11 and on a headless GNOME 50 (Wayland), with a simulated model.
-
-## Requirements
+Requirements:
 
 - Linux x86_64, Rust (edition 2021)
-- Freefall AppImage extracted under `~/.local/opt/freefall/squashfs-root`
-  (override with `freefall.apprun` or `FREEFALL_UI_APPRUN`)
-- OpenCode CLI (`~/.opencode/bin/opencode` or on `PATH`) signed in with
-  `opencode auth login` for the DeepSeek presets
-- Local Whisper server binary + model for voice (defaults match the
-  OpenWhispr/Freefall Voice installation; override in config/Settings)
-- `pw-record` (PipeWire) for microphone capture
-- For the desktop UI: X11/Wayland/OpenGL development packages (same as Harness)
-
-## Build, run and install
+- X11/Wayland/OpenGL development packages for the native UI
+- PipeWire and a local Whisper binary/model for voice input
+- An installed Freefall-compatible desktop runtime for screen actions (configurable path; not bundled)
+- Any OpenAI-compatible provider, or local Ollama for an offline model
 
 ```bash
-cargo build                         # debug build with the desktop UI
-cargo test                          # unit tests
-cargo run --bin flashfreefall       # interactive CLI (default = REPL)
-cargo run --bin freefall-ui         # desktop app window
-cargo run --bin flashfreefall -- ui # same desktop app from the CLI binary
+cargo build                          # debug build with native UI
+cargo test                           # unit + integration tests
+cargo test --no-default-features     # headless CLI build tests
+cargo run --bin flashfreefall        # interactive CLI
+cargo run --bin freefall-ui          # desktop window
 cargo run --bin flashfreefall -- doctor
 
-# release + install launcher into ~/.local (does not touch the original `freefall` binary)
-./scripts/install.sh
-./scripts/install.sh --no-ui        # headless CLI build
-./scripts/install.sh --terminal     # launcher opens the CLI in a terminal
+./scripts/install.sh                 # release build + ~/.local install
+./scripts/install.sh --no-ui         # headless CLI build
+./scripts/install.sh --terminal      # launcher opens the CLI in a terminal
 ```
 
 Installed files:
 
 - `~/.local/bin/flashfreefall` — CLI
 - `~/.local/bin/freefall-ui` — desktop window
-- `~/.local/share/applications/ann-freefall-flash.desktop` — **Ann Freefall-Flash**
-  launcher
-- `~/.local/share/icons/hicolor/512x512/apps/ann-freefall-flash.png`
+- `~/.local/share/applications/ann-voice-agent.desktop` — app launcher
+- `~/.local/share/icons/hicolor/512x512/apps/ann-voice-agent.png` — app icon
+
+## Choose any model provider
+
+### Option 1: any OpenAI-compatible endpoint (recommended)
+
+Set the provider-neutral environment variables:
+
+```bash
+export ANN_BASE_URL="https://your-provider.example/v1"
+export ANN_MODEL="your-model-id"
+export ANN_API_KEY="your-api-key"        # optional for local endpoints
+flashfreefall run "Open the calculator"
+```
+
+The same fields can be saved in config under `provider.base_url`, `provider.model`, `provider.api_key` and `provider.label`, or edited in **Settings → Model provider** in the desktop app. They are used by the `Custom provider` preset.
+
+### Option 2: local Ollama (offline default)
+
+The default preset is `qwen` on local Ollama:
+
+```bash
+export ANN_MODEL="qwen3.5:4b"
+flashfreefall doctor
+flashfreefall --fake run "Say hello and open the demo"
+```
+
+### Option 3: built-in hosted presets
+
+The catalog also includes convenience presets for OpenCode Go, OpenCode, Sarvam AI and additional Ollama models. These are optional; credentials stay in environment variables:
+
+- `OPENCODE_API_KEY` for OpenCode Go / OpenCode presets
+- `SARVAM_API_KEY` for Sarvam AI presets
+
+No external OpenCode CLI is required: hosted requests go straight from the local gateway to the provider's OpenAI-compatible API.
 
 ## Quick start
 
 ```bash
-# Check everything first
+# Diagnostics: provider, gateway, runtime, Whisper, recorder
 flashfreefall doctor
 
-# Safe offline demo: fake Freefall screen, local task, DeepSeek through OpenCode
-flashfreefall --fake --model deepseek-flash run "Say hello and open the demo"
+# Safe offline demo with the fixture screen
+flashfreefall --fake --model qwen run "Say hello and open the demo"
 
-# Interactive voice shell: press Enter to record, Enter again to stop
+# Interactive voice/text shell
 flashfreefall
 
 # Standalone push-to-talk loop
 flashfreefall voice
 
-# Desktop window (Skydive-style mic button + model/mode selectors)
+# Desktop window
 freefall-ui
 ```
 
 In the UI:
 
-1. Pick **DeepSeek V4.1 Flash 1214 Fast** or **DeepSeek V4.1 Flash 1214** (or a
-   local Ollama preset) in the selector or on the **Models** page.
-2. Pick a Freefall mode: **Dry run**, **Guide**, or **Background** (background
-   needs a target app name in the composer field).
-3. Tap the microphone or press **Space / Ctrl+Space**, speak, and press again
-   to stop. The transcript is sent automatically and the action log streams
-   live into the conversation.
-4. **Cancel** stops the running Freefall client. Every request is stored in
-   **History** and in the sidebar sessions.
+1. Choose a model in the selector or **Models** page. Use **Custom provider** for your own endpoint.
+2. Pick a mode: **Dry run**, **Guide**, **Background** (needs a target app) or choose Drive per request after confirmation.
+3. Tap the microphone or press **Space** / **Ctrl+Space**, speak, then press again to stop. The transcript is sent automatically and the activity log streams live.
+4. **Cancel** stops the in-progress request. Requests are saved in **History** and the sidebar sessions.
+5. Enable **Fake demo mode** (or `--fake`) to exercise the full pipeline without real screen input.
 
-Enable **Fake demo mode** in Settings (or `--fake` / `/fake on`) to try the
-entire pipeline with Freefall's fixture screen and no real input.
+## Desktop modes and safety
 
-For screenshots and QA, `FREEFALL_UI_PREVIEW` accepts comma-separated states
-such as `hero`, `history`, `models`, `diagnostics`, `settings`, `light` or
-`dark`, matching the Harness `HARNESS_UI_PREVIEW` workflow.
+| Request | Behavior |
+| --- | --- |
+| Open websites or installed apps ("open GitHub", "open calculator") | Shows the exact list and opens it after confirmation. No model call and no screen sharing. |
+| Anything else in **Dry run** or **Guide** | Plans or explains without changing the desktop. Dry run asks before making one request real (Drive). |
+| Anything else in **Background** | Can press and fill labelled controls in one already-open app. |
+| Anything else in **Drive** | Uses the real mouse and keyboard after permission for that request only. Never saved as default. Shows a Stop control and ends after 10 minutes or 30 model requests. |
+
+Freefall's safety gate remains in force: confirmation prompts, dry-run default, Escape-twice stop shortcut, and notifications for steps that need approval. The app's provider consent notice shows the actual provider label and endpoint before screen content is sent.
 
 ## CLI
 
@@ -156,7 +149,6 @@ flashfreefall [--config PATH] [-m|--model NAME] [--mode dry-run|guide|background
 Commands:
   repl (default)        interactive voice/text shell
   run [MESSAGE] [--text TEXT] [--json] [--yes]
-                        --yes opens requested websites and apps without asking
   voice [--once] [--transcribe-only] [--check-audio WAV]
   models [--json]
   doctor [--json]
@@ -167,117 +159,97 @@ Commands:
   uninstall
 ```
 
-REPL commands:
+Useful config commands:
 
-```text
-<empty line>                  push-to-talk: record, stop, transcribe, run
-<text>                        typed request through Freefall
-!<shell command>              run a local shell command
-/check-audio <wav>            transcribe a WAV only
-
-/models                       list model presets
-/model [name]                 show or switch model (saved)
-/mode [dry-run|guide|background|drive]
-/target [app|off]             target app for background mode
-/fake [on|off]                fake screen/backends demo mode
-/status                       model, bridge, brain, whisper, session paths
-/sessions, /session <prefix>  list or resume sessions
-/new                          new session
-/history, /export [file]      show/export active session
-
-/doctor                       diagnostics
-/config [show|set k v]        inspect/update config
-/install, /ui, /voice         install launcher, open UI, standalone voice
-/help, /quit
+```bash
+flashfreefall config set provider.base_url https://your-provider.example/v1
+flashfreefall config set provider.model your-model-id
+flashfreefall config set model custom
+flashfreefall config show
 ```
 
-Model aliases include `deepseek-flash-fast`, `flash-fast`,
-`deepseek-flash`, `flash`, `opencode`, `opencode-fast`, bare model ids,
-`qwen`, `gemma`, `phi`, `deepseek-v1-flash*`, and provider/model ids such as
-`opencode-go/gpt-6-luna`, `opencode/big-pickle` and `sarvam/gemma4`.
+`--model` accepts a preset id or any custom model id when the custom provider is configured.
+
+REPL commands include `/models`, `/model`, `/mode`, `/target`, `/fake`, `/status`, `/sessions`, `/session`, `/new`, `/history`, `/export`, `/doctor`, `/config`, `/install`, `/ui`, `/voice`, `/help` and `/quit`. Lines starting with `!` run a local shell command.
 
 ## Configuration
 
-`~/.config/freefall-ui/config.json` (or `FREEFALL_UI_CONFIG`). Important keys:
+Config path: `~/.config/freefall-ui/config.json` (override with `FREEFALL_UI_CONFIG`). Important keys:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `model` | `deepseek-flash` | selected preset id |
+| `model` | `qwen` | preset id (`custom`, `qwen`, `gemma`, `phi`, or any catalog preset) |
+| `provider.label` | `Custom provider` | display label for the custom provider |
+| `provider.base_url` | empty | OpenAI-compatible base URL for `custom` |
+| `provider.model` | empty | model id sent to the custom provider |
+| `provider.api_key` | `null` | optional API key (prefer `ANN_API_KEY` env) |
+| `provider.timeout_secs` | `180` | upstream request timeout |
 | `mode` | `dry-run` | `dry-run`, `guide` or `background` |
 | `private_app` | `null` | target app for background mode |
-| `fake` | `false` | use Freefall fake screen/backends |
-| `task_timeout_secs` | `240` | per-task budget passed to the client |
-| `brain_port` | `8765` | preferred first loopback port for the managed brain |
-| `bridge_port` | `18770` | preferred OpenCode bridge port (falls back if busy) |
-| `whisper.binary/model/url/language` | local Whisper paths | voice configuration |
+| `fake` | `false` | fixture screen/backends demo mode |
+| `task_timeout_secs` | `240` | per-task budget |
+| `brain_port` | `8765` | preferred desktop runtime brain port |
+| `bridge_port` | `18770` | preferred local model gateway port |
+| `whisper.binary/model/url/language` | local paths | on-device speech configuration |
 | `recorder` | `/usr/bin/pw-record` | microphone recorder |
-| `freefall.apprun` | `~/.local/opt/freefall/squashfs-root/AppRun` | Freefall runtime |
-| `opencode.bin` | auto-discovered | OpenCode CLI path |
+| `freefall.apprun` | `~/.local/opt/freefall/squashfs-root/AppRun` | desktop runtime entry point |
 | `ui.theme` | `dark` | `dark` or `light` |
 
-Environment overrides: `FREEFALL_UI_CONFIG`, `FREEFALL_UI_MODEL`,
-`FREEFALL_UI_MODE`, `FREEFALL_UI_PRIVATE`, `FREEFALL_UI_FAKE`,
-`FREEFALL_UI_DATA_DIR`, `FREEFALL_UI_APPRUN`, `FREEFALL_UI_WHISPER_BIN`,
-`FREEFALL_UI_WHISPER_MODEL`, `FREEFALL_UI_WHISPER_URL`, `OPENCODE_BIN`,
-`FREEFALL_UI_BRAIN_PORT`, `FREEFALL_UI_BRIDGE_PORT`.
+Environment variables:
 
-Logs are in `<data_dir>/logs`: `app.log` (errors and finished requests, without
-their text), `brain.log`, `whisper.log` and `recorder.log`. Each is kept across
-starts and moved to `<name>.1` at about 1 MB. The Diagnostics page shows the
-newest app log lines and opens the folder.
+| Variable | Purpose |
+| --- | --- |
+| `ANN_BASE_URL`, `ANN_MODEL`, `ANN_API_KEY` | Canonical provider-neutral gateway configuration |
+| `OPENCODE_API_KEY`, `SARVAM_API_KEY` | Optional credentials for hosted presets |
+| `FREEFALL_UI_CONFIG`, `FREEFALL_UI_DATA_DIR` | Config and data locations |
+| `FREEFALL_UI_MODEL`, `FREEFALL_UI_MODE`, `FREEFALL_UI_PRIVATE`, `FREEFALL_UI_FAKE` | Runtime selections |
+| `FREEFALL_UI_APPRUN` | Desktop runtime entry point |
+| `FREEFALL_UI_WHISPER_BIN`, `FREEFALL_UI_WHISPER_MODEL`, `FREEFALL_UI_WHISPER_URL` | Whisper settings |
+| `FREEFALL_UI_BRAIN_PORT`, `FREEFALL_UI_BRIDGE_PORT` | Loopback ports |
 
-The generated Freefall TOML (`<data_dir>/freefall.toml`) is isolated from the
-user's `~/.config/freefall/config.toml`: the app writes it fresh for the model
-being used and points Freefall at its own loopback bridge or Ollama.
+Logs live in `<data_dir>/logs`: `app.log`, `brain.log`, `whisper.log` and `recorder.log`, rotated at about 1 MB.
 
-## How the model connection works
+## Privacy and security
 
-The installed Freefall brain accepts any `vendor:model` OpenAI-compatible
-endpoint. For the DeepSeek presets, Ann Freefall-Flash starts an in-process Rust
-HTTP bridge on loopback with a per-run bearer token. Each Chat Completions
-request (including screen frames as embedded images) is translated into an
-`opencode --standalone run --agent freefall-bridge --model
-opencode-go/<model>` call with restrictions that deny tools/actions. Both
-`deepseek-v4.1-flash-fast` and `deepseek-v4.1-flash` are supported, so the
-model picker changes the actual planner used on the next task.
-
-For local presets, the generated Freefall config uses `ollama:<model>` at
-`http://127.0.0.1:11434/v1`; the bridge is not involved.
-
-## Safety and privacy
-
-- Voice audio stays on the device: recording goes to a temporary WAV and is
-  sent only to the local Whisper loopback server.
-- Each planning step is one model request. OpenCode's extra "name this session"
-  request is off, and your global `AGENTS.md`, `CLAUDE.md`, skills and MCP
-  servers are not sent. **Cancel** also stops the request in progress. The
-  action log and `app.log` show how many requests a task used.
-- The OpenCode bridge listens on loopback only and requires a random bearer
-  token known only to the managed brain.
-- Freefall's own safety gate, dry-run default, confirmations and Esc-twice stop
-  remain in force.
-- The original `~/.local/bin/freefall` binary and Freefall configuration are
-  not overwritten by `flashfreefall install`.
+- **Audio stays local**: recordings go to a temporary WAV and are transcribed by the local Whisper loopback server, then deleted.
+- **Direct provider requests**: the local gateway forwards only the request messages, optional tools and options to the configured endpoint. It does not read your shell history, editor settings, skills or MCP configs.
+- **Token-protected loopback**: the gateway binds `127.0.0.1` with a random per-run bearer token; unauthorized requests are rejected.
+- **Explicit provider consent**: before screen content is sent to a provider for a real task, the app shows the provider label and endpoint and asks once per provider.
+- **Cancel stops work**: cancelling a task drops the in-flight gateway request and stops the desktop runtime process.
+- **No forced vendor account**: local Ollama is the default, and custom OpenAI-compatible endpoints need no vendor-specific CLI or login.
+- Installing Ann Voice Agent does not overwrite an existing `~/.local/bin/freefall` binary or its configuration.
 
 ## Project layout
 
 ```
 src/
-  cli.rs            clap CLI, REPL, voice loop, sessions/config/models/doctor
-  ui.rs             egui desktop UI (hero, conversation, history, models, diagnostics, settings)
-  engine.rs         managed bridge + Freefall brain + client task runner + Whisper
-  launcher.rs       opens websites and installed apps after confirmation
-  applog.rs         app.log and helper logs
-  bridge.rs         local OpenAI-compatible bridge to the OpenCode CLI
-  voice.rs          pw-record, WAV validation, local Whisper server + transcription
-  model_presets.rs  selectable DeepSeek/OpenCode and Ollama presets
-  config.rs         persistent JSON config and environment overrides
-  history.rs        persistent sessions/turns and Markdown export
-  diagnostics.rs    doctor checks shared by CLI and UI
+  cli.rs            CLI, REPL, voice loop, sessions/config/models/doctor
+  ui.rs             native egui UI (hero, conversation, history, models, diagnostics, settings)
+  engine.rs         desktop runtime orchestration, model gateway lifecycle, task runner
+  bridge.rs         vendor-neutral local OpenAI-compatible model gateway
+  model_presets.rs  optional provider presets + custom OpenAI-compatible provider
+  config.rs         JSON config, provider settings, environment overrides
+  diagnostics.rs    shared doctor checks
+  voice.rs          pw-record capture, WAV validation, local Whisper server
+  history.rs        persistent sessions/turns and Markdown/JSON export
+  launcher.rs       confirmed website/app launcher
+  applog.rs         rotating logs and redaction
   install.rs        Linux desktop installer/uninstaller
   main.rs           `flashfreefall` binary
   bin/freefall_ui.rs `freefall-ui` binary
-assets/ann-freefall-flash.png
-scripts/generate_icon.py
-scripts/install.sh
+tests/bridge_e2e.rs gateway forwarding, auth, streaming wrapper and concurrency tests
+scripts/            install helper and icon generator
+assets/             app icon
 ```
+
+## Known limitations
+
+- The desktop action runtime is currently the separately installed Freefall runtime; Ann Voice Agent does not bundle or replace it.
+- The local gateway accepts streaming requests from the runtime and returns OpenAI-style chunks, but forwards each upstream request non-streaming. Token-by-token upstream streaming is not implemented.
+- Anthropic and Gemini native request shapes are not implemented directly; use an OpenAI-compatible gateway in front of them.
+- The built-in preset catalog is a convenience list. Any other model id works through the Custom provider and is forwarded unchanged.
+- Desktop automation safety ultimately depends on the installed runtime and the user's desktop portal permissions.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

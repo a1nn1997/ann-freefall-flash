@@ -66,20 +66,26 @@ impl Default for FreefallRuntime {
     }
 }
 
+/// User-supplied OpenAI-compatible provider used by the `custom` model preset.
+/// Environment variables `ANN_BASE_URL`, `ANN_MODEL`, `ANN_API_KEY` override
+/// the corresponding fields for the current process.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct OpenCodeConfig {
-    /// OpenCode CLI executable. `None` discovers `~/.opencode/bin/opencode` or PATH.
-    pub bin: Option<PathBuf>,
-    pub agent: String,
+pub struct ProviderConfig {
+    pub label: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
     pub timeout_secs: u64,
 }
 
-impl Default for OpenCodeConfig {
+impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
-            bin: None,
-            agent: "freefall-bridge".into(),
+            label: "Custom provider".into(),
+            base_url: String::new(),
+            model: String::new(),
+            api_key: None,
             timeout_secs: 180,
         }
     }
@@ -102,7 +108,7 @@ impl Default for UiConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Model preset id (`deepseek-flash-fast`, `deepseek-flash`, `qwen`, ...).
+    /// Model preset id (`custom`, `qwen`, `gemma`, `phi`, ...).
     pub model: String,
     /// Freefall mode: `dry-run`, `guide`, `background` (needs `private_app`)
     /// or `drive`, which is only for the running app and never saved.
@@ -117,7 +123,7 @@ pub struct Config {
     pub recorder: PathBuf,
     pub whisper: WhisperConfig,
     pub freefall: FreefallRuntime,
-    pub opencode: OpenCodeConfig,
+    pub provider: ProviderConfig,
     pub ui: UiConfig,
     /// Override data directory (`sessions.json`, logs, temp brain config).
     pub data_dir: Option<PathBuf>,
@@ -143,7 +149,7 @@ impl Default for Config {
             recorder: PathBuf::from("/usr/bin/pw-record"),
             whisper: WhisperConfig::default(),
             freefall: FreefallRuntime::default(),
-            opencode: OpenCodeConfig::default(),
+            provider: ProviderConfig::default(),
             ui: UiConfig::default(),
             data_dir: None,
             consented_providers: Vec::new(),
@@ -287,6 +293,51 @@ impl Config {
         self.selected_model().id
     }
 
+    /// Human-readable label for the active model or custom provider.
+    pub fn model_label(&self) -> String {
+        let preset = self.selected_model();
+        if preset.provider == crate::model_presets::PresetProvider::Custom {
+            let label = self.provider.label.trim();
+            let model = self.provider.model.trim();
+            if label.is_empty() || label == "Custom provider" {
+                if model.is_empty() {
+                    "Custom provider".into()
+                } else {
+                    format!("Custom · {model}")
+                }
+            } else {
+                label.to_string()
+            }
+        } else {
+            preset.label.to_string()
+        }
+    }
+
+    /// OpenAI-compatible provider endpoint for the active selection.
+    pub fn provider_base_url(&self) -> String {
+        let preset = self.selected_model();
+        if preset.provider == crate::model_presets::PresetProvider::Custom {
+            self.provider.base_url.trim().to_string()
+        } else {
+            preset.base_url.to_string()
+        }
+    }
+
+    /// `vendor:model` spec handed to the desktop runtime.
+    pub fn model_spec(&self) -> String {
+        let preset = self.selected_model();
+        if preset.provider == crate::model_presets::PresetProvider::Custom {
+            format!("openai-compatible:custom/{}", self.provider.model.trim())
+        } else {
+            preset.freefall_provider_spec()
+        }
+    }
+
+    /// Whether the active selection talks to the local loopback model gateway.
+    pub fn uses_bridge(&self) -> bool {
+        self.selected_model().provider.uses_bridge()
+    }
+
     pub fn apply_env(&mut self) {
         let env = |k: &str| {
             std::env::var(k)
@@ -294,8 +345,26 @@ impl Config {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
-        if let Some(v) = env("FREEFALL_UI_MODEL") {
-            self.model = v;
+        let env_base = env("ANN_BASE_URL").or_else(|| env("FREEFALL_UI_BASE_URL"));
+        let env_model = env("ANN_MODEL").or_else(|| env("FREEFALL_UI_MODEL"));
+        let env_key = env("ANN_API_KEY").or_else(|| env("FREEFALL_UI_API_KEY"));
+        if let Some(v) = env_base.as_ref() {
+            self.provider.base_url = v.clone();
+            self.model = "custom".into();
+        }
+        if let Some(v) = env_model {
+            if env_base.is_some() || !self.provider.base_url.trim().is_empty() {
+                self.provider.model = v;
+                self.model = "custom".into();
+            } else if let Some(preset) = find_model_preset(&v) {
+                self.model = preset.id.into();
+            } else {
+                self.provider.model = v;
+                self.model = "custom".into();
+            }
+        }
+        if let Some(v) = env_key {
+            self.provider.api_key = Some(v);
         }
         if let Some(v) = env("FREEFALL_UI_MODE") {
             self.mode = v;
@@ -321,9 +390,6 @@ impl Config {
         if let Some(v) = env("FREEFALL_UI_WHISPER_URL") {
             self.whisper.url = Some(v);
         }
-        if let Some(v) = env("OPENCODE_BIN") {
-            self.opencode.bin = Some(PathBuf::from(v));
-        }
         if let Some(v) = env("FREEFALL_UI_BRAIN_PORT").and_then(|v| v.parse().ok()) {
             self.brain_port = v;
         }
@@ -333,11 +399,23 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if find_model_preset(&self.model).is_none() {
+        let Some(preset) = find_model_preset(&self.model) else {
             bail!(
                 "unknown model `{}`; run `flashfreefall models` for the available presets",
                 self.model
             );
+        };
+        if preset.provider == crate::model_presets::PresetProvider::Custom {
+            if self.provider.base_url.trim().is_empty() {
+                bail!(
+                    "the custom provider needs a base URL. Set provider.base_url, `ANN_BASE_URL`, or UI Settings → Model provider"
+                );
+            }
+            if self.provider.model.trim().is_empty() {
+                bail!(
+                    "the custom provider needs a model id. Set provider.model, `ANN_MODEL`, or UI Settings → Model provider"
+                );
+            }
         }
         if !is_mode(&self.mode) {
             bail!(
@@ -363,8 +441,18 @@ impl Config {
     }
 
     pub fn set_model(&mut self, name: &str) -> Result<()> {
-        let preset = crate::model_presets::resolve_model_preset(name)?;
-        self.model = preset.id.into();
+        if let Some(preset) = find_model_preset(name) {
+            self.model = preset.id.into();
+            return Ok(());
+        }
+        // Any unrecognised non-empty name is treated as a custom-provider model
+        // id; validation then requires provider.base_url to be configured.
+        let raw = name.trim();
+        if raw.is_empty() {
+            bail!("model name cannot be empty");
+        }
+        self.provider.model = raw.to_string();
+        self.model = "custom".into();
         Ok(())
     }
 
@@ -412,17 +500,33 @@ impl Config {
             "freefall.apprun" | "apprun" => {
                 self.freefall.apprun = Some(PathBuf::from(value));
             }
-            "opencode.bin" => {
-                self.opencode.bin = if value.trim().is_empty() {
+            "provider.base_url" | "base_url" => {
+                self.provider.base_url = value.trim().to_string();
+            }
+            "provider.model" | "provider_model" => {
+                self.provider.model = value.trim().to_string();
+                self.model = "custom".into();
+            }
+            "provider.label" | "provider_label" => {
+                self.provider.label = value.trim().to_string();
+            }
+            "provider.api_key" | "api_key" => {
+                self.provider.api_key = if value.trim().is_empty() {
                     None
                 } else {
-                    Some(PathBuf::from(value))
+                    Some(value.trim().to_string())
                 };
+            }
+            "provider.timeout_secs" => {
+                self.provider.timeout_secs = value
+                    .parse()
+                    .context("provider timeout must be an integer")?;
             }
             "theme" => self.ui.theme = value.to_string(),
             other => bail!(
                 "unknown config key `{other}`. Try model, mode, private_app, fake, timeout, \
-                 brain_port, bridge_port, recorder, whisper.binary, whisper.model, theme"
+                 brain_port, bridge_port, recorder, whisper.binary, whisper.model, theme, \
+                 provider.base_url, provider.model, provider.api_key"
             ),
         }
         self.validate()
@@ -573,6 +677,23 @@ mod tests {
         cfg.validate().unwrap();
         cfg.save().unwrap();
         assert_eq!(Config::load(Some(&path)).unwrap().mode, "dry-run");
+    }
+
+    #[test]
+    fn custom_provider_accepts_any_openai_compatible_endpoint() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.selected_model_id(), "qwen");
+        assert_eq!(cfg.model_spec(), "ollama:qwen3.5:4b");
+        // Unknown model ids become the custom provider model and need a base URL.
+        cfg.set_model("vendor/model-x").unwrap();
+        assert_eq!(cfg.model, "custom");
+        assert!(cfg.validate().is_err());
+        cfg.provider.base_url = "https://provider.example/v1".into();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.provider.model, "vendor/model-x");
+        assert_eq!(cfg.model_spec(), "openai-compatible:custom/vendor/model-x");
+        assert!(cfg.uses_bridge());
+        assert!(cfg.model_label().contains("vendor/model-x"));
     }
 
     #[test]

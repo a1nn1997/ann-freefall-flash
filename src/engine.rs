@@ -1,6 +1,7 @@
-//! Freefall orchestration: a managed OpenCode bridge, a managed Freefall brain
-//! on a loopback port, and one Freefall Linux client run per voice/text task.
-//! The same engine is shared by the interactive CLI and the desktop UI.
+//! Desktop task orchestration: a managed vendor-neutral loopback model gateway,
+//! a managed desktop-runtime brain on a loopback port, and one client run per
+//! voice/text task. The same engine is shared by the interactive CLI and the
+//! native desktop UI.
 
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
@@ -314,9 +315,11 @@ impl Engine {
         };
         let new = self.config();
         if old.bridge_port != new.bridge_port
-            || old.opencode.bin != new.opencode.bin
-            || old.opencode.agent != new.opencode.agent
-            || old.opencode.timeout_secs != new.opencode.timeout_secs
+            || old.provider.label != new.provider.label
+            || old.provider.base_url != new.provider.base_url
+            || old.provider.model != new.provider.model
+            || old.provider.api_key != new.provider.api_key
+            || old.provider.timeout_secs != new.provider.timeout_secs
         {
             self.stop_bridge();
             self.stop_brain();
@@ -346,7 +349,7 @@ impl Engine {
             .clone()
     }
 
-    /// Start (or reuse) the local OpenCode bridge.
+    /// Start (or reuse) the local vendor-neutral model gateway.
     pub fn ensure_bridge(&self) -> Result<BridgeInfo> {
         {
             let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
@@ -358,7 +361,7 @@ impl Engine {
         }
         let cfg = self.config();
         self.stop_bridge();
-        match BridgeServer::start(cfg.bridge_port, &cfg.opencode) {
+        match BridgeServer::start(cfg.bridge_port, &cfg) {
             Ok(server) => {
                 let info = server.info().clone();
                 self.log("bridge", &format!("started on port {}", info.port));
@@ -540,8 +543,8 @@ impl Engine {
         }
         Some((
             preset.provider.slug().to_string(),
-            preset.provider.label().to_string(),
-            preset.base_url.to_string(),
+            cfg.model_label(),
+            cfg.provider_base_url(),
         ))
     }
 
@@ -842,15 +845,15 @@ impl Engine {
         if !opts.fake && !cfg.has_provider_consent(&preset.provider) {
             result.error = Some(format!(
                 "Provider consent required before sending your screen and requests to {} ({}); accept the privacy notice first",
-                preset.provider.label(),
-                preset.base_url
+                cfg.model_label(),
+                cfg.provider_base_url()
             ));
             return result;
         }
 
         on_event(TaskEvent::Stage(format!(
             "Preparing {} · {mode}{}{}",
-            preset.label,
+            cfg.model_label(),
             if opts.fake { " · fake demo" } else { "" },
             private_app
                 .map(|a| format!(" · target {a}"))
@@ -874,8 +877,8 @@ impl Engine {
             return result;
         }
         on_event(TaskEvent::Stage(format!(
-            "Freefall brain ready on 127.0.0.1:{port} (model={})",
-            preset.label
+            "Desktop runtime ready on 127.0.0.1:{port} (model={})",
+            cfg.model_label()
         )));
 
         let apprun = match resolve_apprun(&cfg) {
@@ -1200,10 +1203,7 @@ fn generated_freefall_toml(
     drive: bool,
 ) -> Result<String> {
     let mut out = String::new();
-    out.push_str(&format!(
-        "provider = \"{}\"\n",
-        preset.freefall_provider_spec()
-    ));
+    out.push_str(&format!("provider = \"{}\"\n", cfg.model_spec()));
     out.push_str("decider = \"local\"\n");
     out.push_str("stt = \"off\"\n");
     out.push_str(&format!("stt_language = \"{}\"\n", cfg.whisper.language));
@@ -1214,8 +1214,11 @@ fn generated_freefall_toml(
     out.push_str(&format!("max_seconds = {}.0\n", time_limit(cfg, drive)));
     out.push_str("\n[base_urls]\n");
     match preset.provider {
-        PresetProvider::OpenCodeGo | PresetProvider::OpenCode | PresetProvider::Sarvam => {
-            let info = bridge.ok_or_else(|| anyhow!("OpenCode bridge is not running"))?;
+        PresetProvider::Custom
+        | PresetProvider::OpenCodeGo
+        | PresetProvider::OpenCode
+        | PresetProvider::Sarvam => {
+            let info = bridge.ok_or_else(|| anyhow!("Model gateway is not running"))?;
             out.push_str(&format!("openai-compatible = \"{}\"\n", info.base_url));
         }
         PresetProvider::Ollama => {
@@ -1453,6 +1456,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.whisper.language = "en".into();
         let fast = find_model_preset("deepseek-flash-fast").unwrap();
+        cfg.model = fast.id.into();
         let bridge = BridgeInfo {
             port: 18770,
             token: "t".into(),
@@ -1464,8 +1468,18 @@ mod tests {
         );
         assert!(toml.contains("openai-compatible = \"http://127.0.0.1:18770/v1\""));
         let qwen = find_model_preset("qwen").unwrap();
+        cfg.model = qwen.id.into();
         let toml = generated_freefall_toml(&cfg, qwen, None, true).unwrap();
         assert!(toml.contains("provider = \"ollama:qwen3.5:4b\""));
+
+        // Custom provider: arbitrary OpenAI-compatible model through the local gateway.
+        cfg.model = "custom".into();
+        cfg.provider.base_url = "https://provider.example/v1".into();
+        cfg.provider.model = "vendor/model-x".into();
+        let custom = find_model_preset("custom").unwrap();
+        let toml = generated_freefall_toml(&cfg, custom, Some(&bridge), false).unwrap();
+        assert!(toml.contains("provider = \"openai-compatible:custom/vendor/model-x\""));
+        assert!(toml.contains("openai-compatible = \"http://127.0.0.1:18770/v1\""));
     }
 }
 

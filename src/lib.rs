@@ -1,8 +1,7 @@
-//! Ann Freefall-Flash — voice-first desktop agent UI and Rust CLI built on the
-//! same architecture as Ann Harness: a shared config, selectable model
-//! presets, a loopback OpenCode/DeepSeek bridge, managed Freefall brain and
-//! client processes, persistent sessions, a `doctor` diagnostics surface and
-//! an native egui desktop window.
+//! Ann Voice Agent: a voice-first desktop agent UI and Rust CLI sharing one
+//! config, provider-neutral model catalog, token-protected loopback model
+//! gateway, managed desktop runtime processes, persistent sessions, shared
+//! diagnostics and a native egui desktop window.
 
 pub mod applog;
 pub mod bridge;

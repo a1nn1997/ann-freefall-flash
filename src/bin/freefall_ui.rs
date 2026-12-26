@@ -1,4 +1,4 @@
-//! `freefall-ui` — launches the Ann Freefall-Flash desktop window directly.
+//! `freefall-ui` — launches the Ann Voice Agent desktop window directly.
 
 #[cfg(feature = "ui")]
 fn main() {
