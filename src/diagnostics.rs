@@ -119,26 +119,42 @@ impl Engine {
                     )
                 }
             }
-            PresetProvider::OpenCodeGo | PresetProvider::OpenCode => (
-                if provider_key("OPENCODE_API_KEY") {
-                    CheckStatus::Ok
-                } else {
-                    CheckStatus::Warn
-                },
-                format!(
-                    "{provider_label} · {provider_base} · set OPENCODE_API_KEY for hosted requests"
-                ),
-            ),
-            PresetProvider::Sarvam => (
-                if provider_key("SARVAM_API_KEY") {
-                    CheckStatus::Ok
-                } else {
-                    CheckStatus::Warn
-                },
-                format!(
-                    "{provider_label} · {provider_base} · set SARVAM_API_KEY for hosted requests"
-                ),
-            ),
+            PresetProvider::OpenCodeGo | PresetProvider::OpenCode => {
+                let configured = provider_key("OPENCODE_API_KEY");
+                (
+                    if configured {
+                        CheckStatus::Ok
+                    } else {
+                        CheckStatus::Warn
+                    },
+                    format!(
+                        "{provider_label} · {provider_base} · {}",
+                        if configured {
+                            "OPENCODE_API_KEY configured"
+                        } else {
+                            "set OPENCODE_API_KEY for hosted requests"
+                        }
+                    ),
+                )
+            }
+            PresetProvider::Sarvam => {
+                let configured = provider_key("SARVAM_API_KEY");
+                (
+                    if configured {
+                        CheckStatus::Ok
+                    } else {
+                        CheckStatus::Warn
+                    },
+                    format!(
+                        "{provider_label} · {provider_base} · {}",
+                        if configured {
+                            "SARVAM_API_KEY configured"
+                        } else {
+                            "set SARVAM_API_KEY for hosted requests"
+                        }
+                    ),
+                )
+            }
             PresetProvider::Ollama => (
                 CheckStatus::Ok,
                 format!("{provider_label} · local Ollama at {provider_base}"),

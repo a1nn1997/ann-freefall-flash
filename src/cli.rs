@@ -537,7 +537,7 @@ fn cmd_run(
             "duration_ms": result.duration_ms,
             "lines": result.lines,
             "model_id": opts.model_id,
-            "model_label": cfg.selected_model().label,
+            "model_label": cfg.model_label(),
             "mode": if direct { crate::engine::DIRECT_MODE } else { opts.mode.as_str() },
             "private_app": opts.private_app,
             "fake": opts.fake,
@@ -682,21 +682,13 @@ fn run_repl(mut cfg: Config) -> Result<i32> {
                 }
                 "model" => {
                     if arg.is_empty() {
-                        println!(
-                            "Model: {} ({})",
-                            cfg.selected_model().label,
-                            cfg.selected_model_id()
-                        );
+                        println!("Model: {} ({})", cfg.model_label(), cfg.selected_model_id());
                     } else {
                         match cfg.set_model(arg) {
                             Ok(()) => {
                                 save_and_apply(&mut cfg, &engine)?;
                                 opts.model_id = cfg.selected_model_id().to_string();
-                                println!(
-                                    "Model switched to {} ({})",
-                                    cfg.selected_model().label,
-                                    cfg.model
-                                );
+                                println!("Model switched to {} ({})", cfg.model_label(), cfg.model);
                             }
                             Err(err) => eprintln!("{err:#}"),
                         }

@@ -253,6 +253,53 @@ struct Upstream {
     api_key: Option<String>,
 }
 
+/// OpenCode's inference API expects coding-agent clients to identify themselves
+/// and keep a stable per-conversation session header. Other OpenAI-compatible
+/// endpoints should not receive headers they do not understand.
+fn is_opencode_inference_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .map(|u| u.host_str() == Some("opencode.ai") && u.path().contains("/inference"))
+        .unwrap_or(false)
+}
+
+/// Stable per-conversation identifier for OpenCode Go. It hashes the first
+/// system/developer and user messages so every turn in one conversation reuses
+/// the same routing/cache key, while different conversations get different ids.
+fn conversation_session_id(messages: &[Value]) -> String {
+    let mut system = None;
+    let mut user = None;
+    for message in messages {
+        match message.get("role").and_then(Value::as_str) {
+            Some("system" | "developer") if system.is_none() => system = Some(message),
+            Some("user") if user.is_none() => user = Some(message),
+            _ => {}
+        }
+        if system.is_some() && user.is_some() {
+            break;
+        }
+    }
+    // 128-bit FNV-1a: deterministic across runs and independent of std's
+    // randomly seeded hasher, which is what makes it useful for prompt caching.
+    let mut hash: u128 = 0x6c62272e07bb014262b821756295c58d;
+    let prime: u128 = 0x0000000001000000000000000000013b;
+    for (label, message) in [("system", system), ("user", user)] {
+        let Some(message) = message else { continue };
+        let encoded = serde_json::to_vec(message).unwrap_or_default();
+        for byte in label
+            .as_bytes()
+            .iter()
+            .chain(b"\n")
+            .chain(encoded.iter())
+            .chain(b"\n")
+        {
+            hash ^= u128::from(*byte);
+            hash = hash.wrapping_mul(prime);
+        }
+    }
+    format!("ann-voice-{hash:032x}")
+}
+
 fn resolve_upstream(requested_model: &str, custom: &ProviderConfig) -> Result<Upstream, String> {
     // Explicit custom model reference from the desktop runtime.
     if let Some(rest) = requested_model.strip_prefix("custom/") {
@@ -390,6 +437,14 @@ async fn chat_handler(
         Ok(u) => u,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
     };
+    let opencode_session = is_opencode_inference_url(&upstream.base_url).then(|| {
+        let messages = request
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        conversation_session_id(messages)
+    });
 
     let permit = match state.slot.clone().try_acquire_owned() {
         Ok(p) => p,
@@ -415,6 +470,12 @@ async fn chat_handler(
         .json(&forwarded);
     if let Some(key) = upstream.api_key.as_deref() {
         req = req.bearer_auth(key);
+    }
+    if let Some(session) = opencode_session.as_deref() {
+        req = req.header("x-opencode-session", session).header(
+            "User-Agent",
+            concat!("Ann-Voice-Agent/", env!("CARGO_PKG_VERSION")),
+        );
     }
     state.calls.fetch_add(1, Ordering::SeqCst);
     let resp = match req.send().await {
@@ -512,4 +573,39 @@ async fn chat_handler(
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from(out))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_opencode_inference_endpoints_only() {
+        assert!(is_opencode_inference_url(
+            "https://opencode.ai/inference/go/openai/v1"
+        ));
+        assert!(is_opencode_inference_url(
+            "https://opencode.ai/inference/openai/v1"
+        ));
+        assert!(!is_opencode_inference_url("https://api.sarvam.ai/v2"));
+        assert!(!is_opencode_inference_url("https://opencode.ai.example/v1"));
+        assert!(!is_opencode_inference_url("not a url"));
+    }
+
+    #[test]
+    fn opencode_session_id_is_stable_per_conversation() {
+        let system = json!({"role": "system", "content": "system A"});
+        let user = json!({"role": "user", "content": "hello"});
+        let assistant = json!({"role": "assistant", "content": "hi"});
+        let tool = json!({"role": "tool", "content": "result"});
+        let one = conversation_session_id(&[system.clone(), user.clone()]);
+        let two = conversation_session_id(&[system.clone(), user.clone(), assistant, tool]);
+        assert_eq!(one, two);
+        assert!(one.starts_with("ann-voice-"));
+        assert_eq!(one.len(), "ann-voice-".len() + 32);
+
+        let different_user = json!({"role": "user", "content": "different"});
+        let other = conversation_session_id(&[system, different_user]);
+        assert_ne!(one, other);
+    }
 }
