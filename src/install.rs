@@ -141,24 +141,34 @@ fn sibling_ui_binary() -> Option<PathBuf> {
 const FREEFALL_ENTRY: &str = "ai.freefall.app.desktop";
 
 /// GNOME only gives a stop shortcut to a program whose app entry is
-/// installed. Add a hidden one for Freefall when there is none.
+/// installed, and it ignores an entry whose program it cannot find: the
+/// desktop's PATH may lack ~/.local/bin, so this one names the full path.
+/// Freefall's own entry, if a system package installed one, is left to win.
 pub fn ensure_freefall_entry() -> Result<()> {
     let system = ["/usr/share", "/usr/local/share"].map(PathBuf::from);
-    let own = xdg_data_home();
     if system
         .iter()
-        .chain([&own])
         .any(|d| d.join("applications").join(FREEFALL_ENTRY).is_file())
     {
         return Ok(());
     }
-    let dir = own.join("applications");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(
-        dir.join(FREEFALL_ENTRY),
-        "[Desktop Entry]\nType=Application\nName=Freefall\nExec=freefall-ui\nNoDisplay=true\n",
+    let path = xdg_data_home().join("applications").join(FREEFALL_ENTRY);
+    let entry = freefall_entry(&std::env::current_exe()?);
+    match std::fs::read_to_string(&path) {
+        Ok(old) if old == entry => return Ok(()),
+        // Not one this app wrote: keep it.
+        Ok(old) if !old.contains("NoDisplay=true") => return Ok(()),
+        _ => {}
+    }
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new("/")))?;
+    std::fs::write(&path, entry).with_context(|| format!("creating {FREEFALL_ENTRY}"))
+}
+
+fn freefall_entry(program: &Path) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Freefall\nExec=\"{}\"\nNoDisplay=true\n",
+        program.display()
     )
-    .with_context(|| format!("creating {FREEFALL_ENTRY}"))
 }
 
 pub fn install(opts: &InstallOptions) -> Result<InstallReport> {

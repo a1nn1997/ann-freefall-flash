@@ -1057,7 +1057,7 @@ fn ask_control() -> Result<bool> {
         return Ok(false);
     }
     eprintln!(
-        "Drive mode: for this one request, Freefall will move your real mouse and type on your real keyboard, in any window. Close anything private first."
+        "Drive mode: for this one request, Freefall will move your real mouse and type on your real keyboard, in any window, and press Enter by itself, for example to search. It can make up to 30 model requests in 10 minutes. Close anything private first."
     );
     eprint!("Press Ctrl+C here to stop it. Type yes to allow: ");
     let mut line = String::new();

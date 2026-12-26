@@ -63,6 +63,8 @@ struct BrainHandle {
     child: Child,
     port: u16,
     model_id: String,
+    /// Started with the limits of a Drive run.
+    drive: bool,
     socket_path: PathBuf,
     owner: String,
 }
@@ -161,6 +163,82 @@ fn all_refused(lines: &[String]) -> Option<String> {
         ));
     };
     Some(format!("Nothing was done. {plain}"))
+}
+
+/// Why Freefall gave up on a task, in plain words; `None` when it did not say.
+fn why_stopped(lines: &[String]) -> Option<String> {
+    let said = lines
+        .iter()
+        .rev()
+        .find_map(|l| l.split_once("Task stopped: "))
+        .map(|(_, why)| why.trim())?;
+    let refused = lines
+        .iter()
+        .rev()
+        .filter(|l| l.starts_with("c_"))
+        .find_map(|l| l.split_once("ok=false"))
+        .map(|(_, code)| code.trim())
+        .unwrap_or("");
+    // A step the safety check wanted confirmed, and what came of it.
+    for (note, why) in [
+        ("log: confirm refused: ", "You stopped it at this step"),
+        (
+            "log: confirm unanswered: ",
+            "Freefall asked about this step in a notification and got no answer within a minute",
+        ),
+        (
+            "log: confirm false: ",
+            "Freefall stopped before this step, because it needed your yes and could not ask",
+        ),
+    ] {
+        if let Some(step) = lines.iter().rev().find_map(|l| l.strip_prefix(note)) {
+            let step: String = step.chars().take(200).collect();
+            return Some(format!("{why}: {step}."));
+        }
+    }
+    let why = if refused.contains("no_frame_mapping") {
+        "the AI answered too late, about a screen Freefall no longer had. Update Freefall, then try again"
+    } else if refused.contains("open_not_found") {
+        "it could not find the app or page it wanted to open"
+    } else if refused.contains("user holds a modifier") {
+        "you were holding Shift, Ctrl, Alt or the Super key"
+    } else if said.starts_with("command failed or denied") {
+        if refused.is_empty() {
+            "one step was not allowed. It may need you to do that step yourself"
+        } else {
+            return Some(format!(
+                "Freefall stopped: one step did not work ({refused})."
+            ));
+        }
+    } else {
+        return Some(format!("Freefall stopped: {said}."));
+    };
+    Some(format!("Freefall stopped: {why}."))
+}
+
+/// Whether a request asks for something to be done on the computer, rather
+/// than only answered. A wrong yes costs one question, a wrong no a plan
+/// nobody asked for, so any such word counts.
+pub fn wants_action(prompt: &str) -> bool {
+    const DOING: &[&str] = &[
+        "add", "apply", "book", "buy", "cancel", "change", "check", "click", "close", "copy",
+        "create", "delete", "download", "drag", "edit", "fill", "find", "go", "install", "launch",
+        "log", "look", "make", "message", "move", "open", "paste", "play", "post", "press", "put",
+        "remove", "rename", "reply", "run", "save", "scroll", "search", "select", "send", "set",
+        "sign", "start", "stop", "submit", "switch", "turn", "type", "upload", "use", "visit",
+        "write",
+    ];
+    let text = prompt.trim().to_lowercase();
+    let mut words = text
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .peekable();
+    // "what is on my screen?", "how do I open a file?" want an answer.
+    let asks = matches!(
+        words.peek().copied(),
+        Some("what" | "what's" | "how" | "why" | "who" | "when" | "where" | "which" | "explain")
+    ) && !text.contains(['.', ',', '\n']);
+    !asks && words.any(|w| DOING.contains(&w))
 }
 
 /// Remove recordings whose app has ended.
@@ -467,7 +545,8 @@ impl Engine {
         ))
     }
 
-    fn ensure_brain(&self, preset_id: &str) -> Result<u16> {
+    /// `drive`: with the longer limits of a Drive run.
+    fn ensure_brain(&self, preset_id: &str, drive: bool) -> Result<u16> {
         let _start = self.brain_start.lock().unwrap_or_else(|e| e.into_inner());
         if self.cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("Cancelled"));
@@ -487,7 +566,11 @@ impl Engine {
             let mut guard = self.brain.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(brain) = guard.as_mut() {
                 let alive = brain.child.try_wait().ok().flatten().is_none();
-                if alive && brain.model_id == preset_id && tcp_open(127, brain.port) {
+                if alive
+                    && brain.model_id == preset_id
+                    && brain.drive == drive
+                    && tcp_open(127, brain.port)
+                {
                     return Ok(brain.port);
                 }
                 if let Some(mut old) = guard.take() {
@@ -514,7 +597,7 @@ impl Engine {
             .join(".freefall")
             .join(format!("control-{port}.sock"));
         let config_path = cfg.data_dir().join("freefall.toml");
-        let toml = generated_freefall_toml(&cfg, preset, bridge_info.as_ref())?;
+        let toml = generated_freefall_toml(&cfg, preset, bridge_info.as_ref(), drive)?;
         std::fs::write(&config_path, toml)
             .with_context(|| format!("writing {}", config_path.display()))?;
 
@@ -556,6 +639,7 @@ impl Engine {
             child,
             port,
             model_id: preset_id.to_string(),
+            drive,
             socket_path,
             owner,
         };
@@ -662,7 +746,7 @@ impl Engine {
             .output()
             .with_context(|| format!("starting {}", apprun.display()))?;
         let text = [help.stdout, help.stderr].concat();
-        if !String::from_utf8_lossy(&text).contains("--allow-control") {
+        if !String::from_utf8_lossy(&text).contains("[--ask]") {
             return Err(anyhow!(
                 "The installed Freefall is too old for Drive mode. Update it, then try again."
             ));
@@ -772,7 +856,7 @@ impl Engine {
                 .map(|a| format!(" · target {a}"))
                 .unwrap_or_default()
         )));
-        let port = match self.ensure_brain(preset.id) {
+        let port = match self.ensure_brain(preset.id, drive) {
             Ok(p) => p,
             Err(err) => {
                 if self.cancel.load(Ordering::SeqCst) {
@@ -802,7 +886,7 @@ impl Engine {
             }
         };
         let brain_url = format!("ws://127.0.0.1:{port}/v1/session");
-        let timeout_secs = cfg.task_timeout_secs.max(10);
+        let timeout_secs = time_limit(&cfg, drive);
         let mut args: Vec<String> = vec![
             "client".into(),
             "--brain".into(),
@@ -826,6 +910,8 @@ impl Engine {
         }
         if drive {
             args.push("--allow-control".into());
+            args.push("--allow-enter".into());
+            args.push("--ask".into());
         }
 
         let mut cmd = Command::new(&apprun);
@@ -996,6 +1082,8 @@ impl Engine {
                     .clone()
                     .unwrap_or_else(|| "The task needs your input".into()),
             );
+        } else if let Some(why) = why_stopped(&lines).filter(|_| !result.success) {
+            result.error = Some(why);
         } else if !result.success {
             let stderr_tail = {
                 let guard = stderr_lines.lock().unwrap_or_else(|e| e.into_inner());
@@ -1090,10 +1178,26 @@ fn choose_brain_port(start: u16) -> Result<u16> {
     ))
 }
 
+/// The most model requests one Drive run makes for its steps, so a task that
+/// goes nowhere cannot run up a bill.
+pub const DRIVE_MAX_STEPS: u32 = 30;
+/// A model takes several seconds a step, so a real task needs minutes.
+const DRIVE_MIN_SECS: u64 = 600;
+
+fn time_limit(cfg: &Config, drive: bool) -> u64 {
+    let secs = cfg.task_timeout_secs.max(10);
+    if drive {
+        secs.max(DRIVE_MIN_SECS)
+    } else {
+        secs
+    }
+}
+
 fn generated_freefall_toml(
     cfg: &Config,
     preset: &crate::model_presets::ModelPreset,
     bridge: Option<&BridgeInfo>,
+    drive: bool,
 ) -> Result<String> {
     let mut out = String::new();
     out.push_str(&format!(
@@ -1104,8 +1208,10 @@ fn generated_freefall_toml(
     out.push_str("stt = \"off\"\n");
     out.push_str(&format!("stt_language = \"{}\"\n", cfg.whisper.language));
     out.push_str("confirmations = true\n");
-    out.push_str("max_turns = 0\n");
-    out.push_str("max_seconds = 120.0\n");
+    // 0 is Freefall's own limit, which is too low for a real task.
+    let turns = if drive { DRIVE_MAX_STEPS } else { 0 };
+    out.push_str(&format!("max_turns = {turns}\n"));
+    out.push_str(&format!("max_seconds = {}.0\n", time_limit(cfg, drive)));
     out.push_str("\n[base_urls]\n");
     match preset.provider {
         PresetProvider::OpenCodeGo | PresetProvider::OpenCode | PresetProvider::Sarvam => {
@@ -1173,6 +1279,67 @@ mod tests {
         .to_vec();
         assert_eq!(extract_summary(&lines), None);
         assert_eq!(action_counts(&lines), (1, 0));
+    }
+
+    #[test]
+    fn a_stopped_task_says_why() {
+        let lines = |all: &[&str]| all.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        // The lines of a real failed run.
+        let why = why_stopped(&lines(&[
+            "c_000000000007 ok=true ",
+            "c_000000000008 ok=false no_frame_mapping",
+            "log: brain error stopped: Task stopped: command failed or denied",
+            "error: task stopped",
+        ]));
+        assert!(why.unwrap().contains("answered too late"));
+        let why = why_stopped(&lines(&[
+            "c_1 ok=true ",
+            "log: brain error stopped: Task stopped: command failed or denied",
+        ]));
+        assert!(why.unwrap().contains("do that step yourself"));
+        let why = why_stopped(&lines(&[
+            "log: confirm false: press return (button \"Send\")",
+            "log: brain error stopped: Task stopped: command failed or denied",
+        ]));
+        assert!(why.unwrap().contains("press return (button \"Send\")"));
+        let why = why_stopped(&lines(&["log: x: Task stopped: no fresh frame"]));
+        assert_eq!(why.unwrap(), "Freefall stopped: no fresh frame.");
+        assert_eq!(why_stopped(&lines(&["say: hello"])), None);
+    }
+
+    #[test]
+    fn real_tasks_are_told_from_questions() {
+        for task in [
+            "Hey man, what's up?\n Maybe just do one thing, open LinkedIn in a new tab\n and search for canonical jobs\n and see if there is any job available for my role?",
+            "search for canonical jobs on linkedin",
+            "can you open the calculator?",
+            "What a day. Close all my tabs",
+        ] {
+            assert!(wants_action(task), "{task}");
+        }
+        for question in [
+            "what you can do for me",
+            "what is on my screen?",
+            "how do I open a file in vim?",
+            "summarise this page",
+        ] {
+            assert!(!wants_action(question), "{question}");
+        }
+    }
+
+    #[test]
+    fn drive_runs_get_more_steps_and_time() {
+        let cfg = Config::default();
+        let qwen = find_model_preset("qwen").unwrap();
+        let limits = |drive| {
+            let toml = generated_freefall_toml(&cfg, qwen, None, drive).unwrap();
+            toml.lines()
+                .filter(|l| l.starts_with("max_"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        assert_eq!(limits(false), "max_turns = 0, max_seconds = 240.0");
+        assert_eq!(limits(true), "max_turns = 30, max_seconds = 600.0");
     }
 
     #[test]
@@ -1291,13 +1458,13 @@ mod tests {
             token: "t".into(),
             base_url: "http://127.0.0.1:18770/v1".into(),
         };
-        let toml = generated_freefall_toml(&cfg, fast, Some(&bridge)).unwrap();
+        let toml = generated_freefall_toml(&cfg, fast, Some(&bridge), false).unwrap();
         assert!(
             toml.contains("provider = \"openai-compatible:opencode-go/deepseek-v4.1-flash-fast\"")
         );
         assert!(toml.contains("openai-compatible = \"http://127.0.0.1:18770/v1\""));
         let qwen = find_model_preset("qwen").unwrap();
-        let toml = generated_freefall_toml(&cfg, qwen, None).unwrap();
+        let toml = generated_freefall_toml(&cfg, qwen, None, true).unwrap();
         assert!(toml.contains("provider = \"ollama:qwen3.5:4b\""));
     }
 }

@@ -19,7 +19,7 @@ use egui::epaint::Shape;
 
 use crate::config::{Config, DRIVE_MODE};
 use crate::diagnostics::{Check, CheckStatus};
-use crate::engine::{Engine, TaskEvent, TaskOptions, TaskResult};
+use crate::engine::{wants_action, Engine, TaskEvent, TaskOptions, TaskResult, DRIVE_MAX_STEPS};
 use crate::history::{SessionRecord, SessionStore, Turn};
 use crate::launcher::{self, LaunchPlan};
 use crate::model_presets::{find_model_preset, ModelPreset, MODEL_PRESETS};
@@ -60,6 +60,10 @@ pub fn run(config: Config) -> Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport,
+        // On Wayland, waiting for the screen freezes the app while another
+        // window covers it, so a finished task would not be recorded. The
+        // desktop prevents tearing there anyway.
+        vsync: std::env::var_os("WAYLAND_DISPLAY").is_none(),
         ..Default::default()
     };
     eframe::run_native(
@@ -332,6 +336,56 @@ struct RunningUi {
 struct PendingControl {
     prompt: String,
     source: String,
+    /// Asked because the request wants something done while the mode is Dry
+    /// run, so only planning it is offered too.
+    can_plan: bool,
+}
+
+/// A desktop notification with the outcome of a Drive run, where the desktop
+/// has `notify-send`.
+fn notify_done(result: &TaskResult) {
+    let (title, text) = match (&result.error, &result.summary) {
+        _ if result.cancelled => ("Freefall stopped", "You have your mouse and keyboard back."),
+        (Some(err), _) => ("Freefall could not finish", err.as_str()),
+        (None, Some(text)) => ("Freefall finished", text.as_str()),
+        (None, None) => ("Freefall finished", ""),
+    };
+    // Notification servers read simple markup.
+    let text = truncate(text, 240)
+        .replace('&', "&amp;")
+        .replace('<', "&lt;");
+    let mut cmd = std::process::Command::new("notify-send");
+    cmd.args([
+        "--app-name=Ann Freefall-Flash",
+        "--icon=ann-freefall-flash",
+        "--",
+    ])
+    .args([title, &text])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    let _ = cmd.status();
+}
+
+/// The app's window before it shrank for a Drive run.
+#[derive(Clone, Copy)]
+struct FullWindow {
+    size: egui::Vec2,
+    maximized: bool,
+    fullscreen: bool,
+}
+
+/// Freefall's small window while it drives.
+const DRIVE_PANEL: egui::Vec2 = vec2(420.0, 96.0);
+
+/// How a request may start: `Ask` first when it needs the user's yes.
+#[derive(Clone, Copy, PartialEq)]
+enum Start {
+    Ask,
+    /// The user chose to see only the plan.
+    Plan,
+    /// The user allowed the real mouse and keyboard for this request.
+    Control,
 }
 
 /// A request to open websites or apps, waiting for the user's yes.
@@ -499,8 +553,8 @@ struct UiApp {
     pending_consent: Option<PendingConsent>,
     pending_launch: Option<PendingLaunch>,
     pending_control: Option<PendingControl>,
-    /// The window size to go back to after a Drive run.
-    full_size: Option<egui::Vec2>,
+    /// The window to go back to after a Drive run.
+    full_size: Option<FullWindow>,
     last_whisper_probe: Instant,
     // misc
     scroll_to_bottom: bool,
@@ -779,17 +833,10 @@ impl UiApp {
     }
 
     fn run_task(&mut self, prompt: String, source: &str, ctx: &egui::Context) {
-        self.start_task(prompt, source, ctx, false);
+        self.start_task(prompt, source, ctx, Start::Ask);
     }
 
-    /// `allow_control`: the user has just said yes to a Drive run.
-    fn start_task(
-        &mut self,
-        prompt: String,
-        source: &str,
-        ctx: &egui::Context,
-        allow_control: bool,
-    ) {
+    fn start_task(&mut self, prompt: String, source: &str, ctx: &egui::Context, start: Start) {
         let prompt = prompt.trim().to_string();
         if prompt.is_empty() || self.running.is_some() || self.question_open() {
             return;
@@ -811,7 +858,11 @@ impl UiApp {
             return;
         };
         let mut opts = self.opts();
-        opts.allow_control = allow_control;
+        if start == Start::Control {
+            // For this request only: the mode picked in the window stays.
+            opts.mode = DRIVE_MODE.into();
+            opts.allow_control = true;
+        }
         if opts.mode == "background" && opts.private_app.is_none() {
             self.toast(
                 "Background mode needs a target app in Settings or the composer field.",
@@ -839,10 +890,13 @@ impl UiApp {
                 return;
             }
         }
-        if opts.mode == DRIVE_MODE && !allow_control {
+        // A dry run of a real task spends model requests on pretending, so ask.
+        let can_plan = opts.mode == "dry-run" && !opts.fake && wants_action(&prompt);
+        if start == Start::Ask && (opts.mode == DRIVE_MODE || can_plan) {
             self.pending_control = Some(PendingControl {
                 prompt,
                 source: source.to_string(),
+                can_plan,
             });
             release_focus(ctx);
             return;
@@ -901,6 +955,10 @@ impl UiApp {
                 }
             });
             let _ = last_stage;
+            if drive {
+                // The window may be behind the one Freefall worked in.
+                notify_done(&result);
+            }
             let _ = tx.send(UiEvent::TaskDone {
                 session_id,
                 turn_id,
@@ -1143,11 +1201,15 @@ impl UiApp {
         let Some(pending) = self.pending_control.clone() else {
             return;
         };
-        let mut decision: Option<bool> = None;
+        let mut decision: Option<Option<Start>> = None;
         // Buttons only: a stray Enter must not hand over the mouse.
         egui::Modal::new(Id::new("allow-control")).show(ctx, |ui| {
             ui.set_max_width(480.0);
-            ui.heading("Let Freefall use your mouse and keyboard?");
+            ui.heading(if pending.can_plan {
+                "Do this for real?"
+            } else {
+                "Let Freefall use your mouse and keyboard?"
+            });
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!("Your request: “{}”", truncate(&pending.prompt, 160)))
@@ -1155,11 +1217,25 @@ impl UiApp {
                     .color(t.text),
             );
             ui.add_space(6.0);
+            let desktop_asks = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                "Your desktop asks next. Under “Remote Desktop”, switch on “Allow Remote Interaction”, then press Share. If it offers a stop shortcut, press Add."
+            } else {
+                ""
+            };
+            let limits = format!(
+                "It takes up to 10 minutes and {DRIVE_MAX_STEPS} steps. Each step sends a picture of your screen to {} and is one model request.",
+                find_model_preset(&self.model_id).map_or("the model", |p| p.label)
+            );
             for line in [
-                "It can click and type in any window until this request ends. Close anything private first.",
-                "To stop, press Stop in the small window, or the stop shortcut your desktop shows (Esc twice on X11, Super+Esc on Wayland).",
-                "Steps its safety check wants confirmed, such as sending, deleting or buying, are refused: you do those yourself.",
-            ] {
+                "Freefall will use your real mouse and keyboard. It can click and type in any window until this request ends. Close anything private first.",
+                &limits,
+                "To stop, press Esc twice on X11 or Ctrl+Super+Esc on Wayland, or press Stop in the small window (another window may cover it).",
+                "It presses Enter and Space on its own, for example to search. For steps that look like sending, deleting, buying or signing in, a notification asks you first, but its check can miss one, so watch it.",
+                desktop_asks,
+            ]
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            {
                 ui.label(
                     RichText::new(line)
                         .font(FontId::proportional(12.5))
@@ -1170,19 +1246,22 @@ impl UiApp {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if secondary_button(ui, t, "Cancel") {
-                    decision = Some(false);
+                    decision = Some(None);
+                }
+                if pending.can_plan && secondary_button(ui, t, "Only show the plan") {
+                    decision = Some(Some(Start::Plan));
                 }
                 if styled_button(ui, "Allow for this request", t.danger, Color32::WHITE) {
-                    decision = Some(true);
+                    decision = Some(Some(Start::Control));
                 }
             });
         });
         match decision {
-            Some(true) => {
+            Some(Some(start)) => {
                 self.pending_control = None;
-                self.start_task(pending.prompt, &pending.source, ctx, true);
+                self.start_task(pending.prompt, &pending.source, ctx, start);
             }
-            Some(false) => {
+            Some(None) => {
                 self.pending_control = None;
                 self.give_back(pending.prompt, &pending.source);
                 self.toast("Nothing was done.", false);
@@ -1198,16 +1277,40 @@ impl UiApp {
         let driving = self.running.as_ref().is_some_and(|r| r.drive);
         match (driving, self.full_size) {
             (true, None) => {
-                self.full_size = Some(ctx.screen_rect().size());
-                ctx.send_viewport_cmd(Cmd::MinInnerSize(vec2(420.0, 96.0)));
-                ctx.send_viewport_cmd(Cmd::InnerSize(vec2(420.0, 96.0)));
+                let (maximized, fullscreen) = ctx.input(|i| {
+                    let v = i.viewport();
+                    (v.maximized == Some(true), v.fullscreen == Some(true))
+                });
+                self.full_size = Some(FullWindow {
+                    size: ctx.screen_rect().size(),
+                    maximized,
+                    fullscreen,
+                });
+                // A maximized window keeps its size and would hide the screen
+                // from the model.
+                ctx.send_viewport_cmd(Cmd::Fullscreen(false));
+                ctx.send_viewport_cmd(Cmd::Maximized(false));
+                ctx.send_viewport_cmd(Cmd::MinInnerSize(DRIVE_PANEL));
+                ctx.send_viewport_cmd(Cmd::InnerSize(DRIVE_PANEL));
                 ctx.send_viewport_cmd(Cmd::WindowLevel(egui::WindowLevel::AlwaysOnTop));
             }
-            (false, Some(size)) => {
+            // The desktop may take a moment to restore the window, and ignores
+            // a new size until then.
+            (true, Some(_)) if ctx.screen_rect().height() > 2.0 * DRIVE_PANEL.y => {
+                ctx.send_viewport_cmd(Cmd::Maximized(false));
+                ctx.send_viewport_cmd(Cmd::InnerSize(DRIVE_PANEL));
+            }
+            (false, Some(full)) => {
                 self.full_size = None;
                 ctx.send_viewport_cmd(Cmd::WindowLevel(egui::WindowLevel::Normal));
-                ctx.send_viewport_cmd(Cmd::InnerSize(size));
                 ctx.send_viewport_cmd(Cmd::MinInnerSize(vec2(940.0, 640.0)));
+                if full.fullscreen {
+                    ctx.send_viewport_cmd(Cmd::Fullscreen(true));
+                } else if full.maximized {
+                    ctx.send_viewport_cmd(Cmd::Maximized(true));
+                } else {
+                    ctx.send_viewport_cmd(Cmd::InnerSize(full.size));
+                }
             }
             _ => {}
         }

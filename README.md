@@ -59,16 +59,19 @@ edits stay in sync.
 | Request | What happens |
 | --- | --- |
 | "open gmail and linkedin in chrome", "open github.com", "search for train times", "open calculator" | Shows the exact list, and opens it when you press **Open**. No model is used and no screen is shared. Works in every mode except fake demo. |
-| Anything else, **Dry run** or **Guide** | Freefall plans or explains the steps. Nothing changes; the result says *Simulated - nothing was changed*. |
+| Anything else, **Dry run** or **Guide** | Freefall plans or explains the steps. Nothing changes; the result says *Simulated - nothing was changed*. In Dry run, a request for something to be done first asks whether to do it for real, which is Drive for that one request. |
 | Anything else, **Background** | Freefall can press and fill labelled controls in one app that is already open. |
 | Anything else, **Drive** | Freefall uses your real mouse and keyboard, in any window, after you allow that one request. |
 
 **Drive** asks every time, is never saved as the default mode, and shows a small
 red window with **Stop** while it runs. The stop shortcut works too: Esc twice on
-X11, Super+Esc on Wayland (your desktop asks you to confirm it). Every stop lets
-go of held keys and mouse buttons. Steps the safety check wants confirmed are
-refused. It needs a Freefall client with `--allow-control`; it is tested on X11
-only, so try it on Wayland with nothing important open.
+X11, Ctrl+Super+Esc on Wayland (your desktop asks you to confirm it). Every stop lets
+go of held keys and mouse buttons. A run ends after 10 minutes or 30 model
+requests, and a notification says how it went. Freefall presses Enter and Space
+by itself when its check rates the step low risk; for other steps the check wants
+confirmed, a notification asks: **Allow**, **Allow all clicks** or **Stop**. On GNOME, switch on **Allow Remote Interaction** in the
+desktop's dialog. It needs a Freefall client with `--ask`, and is tested
+on X11 and on a headless GNOME 50 (Wayland), with a simulated model.
 
 ## Requirements
 
