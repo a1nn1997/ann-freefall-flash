@@ -1,0 +1,48 @@
+[package]
+name = "flash-freefall"
+version = "0.1.0"
+edition = "2021"
+description = "Ann Freefall-Flash — voice-first desktop agent UI and Rust CLI built on Freefall and OpenCode/DeepSeek"
+license = "MIT"
+default-run = "flashfreefall"
+
+[lib]
+name = "flash_freefall"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flashfreefall"
+path = "src/main.rs"
+
+[[bin]]
+name = "freefall-ui"
+path = "src/bin/freefall_ui.rs"
+
+[features]
+# The desktop UI (egui/eframe) is part of the default build, matching the
+# Harness UI architecture. Build headless with `--no-default-features`.
+default = ["ui"]
+ui = ["dep:eframe"]
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+eframe = { version = "0.32", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+libc = "0.2"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "process", "io-util"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
