@@ -341,10 +341,13 @@ struct PendingControl {
 /// has `notify-send`.
 fn notify_done(result: &TaskResult) {
     let (title, text) = match (&result.error, &result.summary) {
-        _ if result.cancelled => ("Freefall stopped", "You have your mouse and keyboard back."),
-        (Some(err), _) => ("Freefall could not finish", err.as_str()),
-        (None, Some(text)) => ("Freefall finished", text.as_str()),
-        (None, None) => ("Freefall finished", ""),
+        _ if result.cancelled => (
+            "Desktop runtime stopped",
+            "You have your mouse and keyboard back.",
+        ),
+        (Some(err), _) => ("Desktop runtime could not finish", err.as_str()),
+        (None, Some(text)) => ("Desktop runtime finished", text.as_str()),
+        (None, None) => ("Desktop runtime finished", ""),
     };
     // Notification servers read simple markup.
     let text = truncate(text, 240)
@@ -407,7 +410,7 @@ const MODES: [(&str, &str, &str); 4] = [
     ),
 ];
 
-const SIMULATED_HINT: &str = "Freefall only planned these steps. To let it use your mouse and keyboard, choose Drive. To open websites or apps, ask only for that, for example “open gmail”.";
+const SIMULATED_HINT: &str = "The desktop runtime only planned these steps. To let it use your mouse and keyboard, choose Drive. To open websites or apps, ask only for that, for example “open gmail”.";
 
 #[derive(Clone)]
 struct PendingConsent {
@@ -477,6 +480,9 @@ struct SettingsDraft {
     bridge_port: String,
     whisper_language: String,
     theme: String,
+    runtime_backend: String,
+    runtime_command: String,
+    runtime_args: String,
     apprun: String,
     provider_label: String,
     provider_base_url: String,
@@ -496,8 +502,16 @@ impl SettingsDraft {
             bridge_port: cfg.bridge_port.to_string(),
             whisper_language: cfg.whisper.language.clone(),
             theme: cfg.ui.theme.clone(),
+            runtime_backend: cfg.runtime.backend.as_str().to_string(),
+            runtime_command: cfg
+                .runtime
+                .command
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            runtime_args: cfg.runtime.args.join(" "),
             apprun: cfg
-                .freefall
+                .runtime
                 .apprun
                 .as_ref()
                 .map(|p| p.display().to_string())
@@ -1201,7 +1215,7 @@ impl UiApp {
             ui.heading(if pending.can_plan {
                 "Do this for real?"
             } else {
-                "Let Freefall use your mouse and keyboard?"
+                "Let the desktop runtime use your mouse and keyboard?"
             });
             ui.add_space(4.0);
             ui.label(
@@ -1220,7 +1234,7 @@ impl UiApp {
                 self.config.model_label()
             );
             for line in [
-                "Freefall will use your real mouse and keyboard. It can click and type in any window until this request ends. Close anything private first.",
+                "The desktop runtime will use your real mouse and keyboard. It can click and type in any window until this request ends. Close anything private first.",
                 &limits,
                 "To stop, press Esc twice on X11 or Ctrl+Super+Esc on Wayland, or press Stop in the small window (another window may cover it).",
                 "It presses Enter and Space on its own, for example to search. For steps that look like sending, deleting, buying or signing in, a notification asks you first, but its check can miss one, so watch it.",
@@ -1336,7 +1350,7 @@ impl UiApp {
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Freefall is using your mouse and keyboard")
+                        RichText::new("Desktop runtime is using your mouse and keyboard")
                             .font(FontId::proportional(14.0))
                             .strong()
                             .color(Color32::WHITE),
@@ -1424,7 +1438,7 @@ impl UiApp {
                 ui.set_max_width(460.0);
                 ui.label(
                     RichText::new(format!(
-                        "Freefall will share screen images and task text with {} ({}). Voice commands are transcribed by the configured speech server.",
+                        "The desktop runtime will share screen images and task text with {} ({}). Voice commands are transcribed by the configured speech server.",
                         pending.provider_label, pending.provider_detail
                     ))
                     .font(FontId::proportional(13.5))
@@ -1827,7 +1841,7 @@ impl UiApp {
 
                 ui.vertical_centered(|ui| {
                     let (label, color) = match &self.voice_phase {
-                        VoicePhase::Idle if running => ("Freefall is working…".to_string(), t.accent_text),
+                        VoicePhase::Idle if running => ("Desktop runtime is working…".to_string(), t.accent_text),
                         VoicePhase::Idle => ("Click the mic or press SPACE to start and stop".to_string(), t.text2),
                         VoicePhase::Recording { started, .. } => {
                             let secs = started.elapsed().as_secs();
@@ -2032,7 +2046,7 @@ impl UiApp {
                             .desired_width(if compact { 150.0 } else { 190.0 })
                             .font(FontId::proportional(12.5)),
                     );
-                    let resp=resp.on_hover_text("For Chrome typing, run freefall-chrome with the page URL, then paste its pid target here. Only the temporary page accepts input.");
+                    let resp=resp.on_hover_text("For Chrome typing, run the browser helper with the page URL, then paste its pid target here. Only the temporary page accepts input.");
                     if resp.changed() {
                         changed = true;
                     }
@@ -2411,7 +2425,7 @@ impl UiApp {
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Tip: switching models takes effect on the next task. The managed desktop brain restarts with the selected model automatically. Configure Custom provider credentials under Settings → Model provider or ANN_* environment variables.")
+                        RichText::new("Tip: switching models takes effect on the next task. The configured desktop runtime restarts with the selected model automatically. Configure Custom provider credentials under Settings → Model provider or ANN_* environment variables.")
                             .font(FontId::proportional(12.0))
                             .color(t.text3),
                     );
@@ -2699,8 +2713,40 @@ impl UiApp {
                         });
                         ui.add_space(10.0);
 
-                        section(ui, t, "Desktop runtime paths", |ui| {
-                            field_row(ui, t, "Freefall AppRun", &mut self.draft.apprun, 520.0);
+                        section(ui, t, "Desktop runtime", |ui| {
+                            ui.label(
+                                RichText::new("Use the Freefall adapter or a custom command backend. Command backends receive the task as the last argument and ANN_RUNTIME_* environment variables.")
+                                    .font(FontId::proportional(12.0))
+                                    .color(t.text3),
+                            );
+                            field_row(
+                                ui,
+                                t,
+                                "Backend (freefall/command)",
+                                &mut self.draft.runtime_backend,
+                                140.0,
+                            );
+                            field_row(
+                                ui,
+                                t,
+                                "Runtime command",
+                                &mut self.draft.runtime_command,
+                                520.0,
+                            );
+                            field_row(
+                                ui,
+                                t,
+                                "Runtime args",
+                                &mut self.draft.runtime_args,
+                                520.0,
+                            );
+                            field_row(
+                                ui,
+                                t,
+                                "Freefall AppRun (adapter)",
+                                &mut self.draft.apprun,
+                                520.0,
+                            );
                             field_row(
                                 ui,
                                 t,
@@ -2745,18 +2791,18 @@ impl UiApp {
                             path_row(
                                 ui,
                                 t,
-                                "Generated Freefall config",
+                                "Generated runtime config",
                                 &self
                                     .config
                                     .data_dir()
-                                    .join("freefall.toml")
+                                    .join("runtime.toml")
                                     .display()
                                     .to_string(),
                             );
                             path_row(
                                 ui,
                                 t,
-                                "Brain log",
+                                "Runtime log",
                                 &self.engine.brain_log_path().display().to_string(),
                             );
                             ui.add_space(6.0);
@@ -2834,7 +2880,15 @@ impl UiApp {
             "light" => "light".into(),
             _ => "dark".into(),
         };
-        cfg.freefall.apprun = non_empty_path(&self.draft.apprun);
+        cfg.runtime.backend = crate::config::RuntimeBackend::parse(&self.draft.runtime_backend)?;
+        cfg.runtime.command = non_empty_path(&self.draft.runtime_command);
+        cfg.runtime.args = self
+            .draft
+            .runtime_args
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        cfg.runtime.apprun = non_empty_path(&self.draft.apprun);
         cfg.provider.label = self.draft.provider_label.trim().to_string();
         cfg.provider.base_url = self.draft.provider_base_url.trim().to_string();
         cfg.provider.model = self.draft.provider_model.trim().to_string();
@@ -3098,7 +3152,7 @@ fn render_turn(ui: &mut Ui, t: &Theme, turn: &Turn) {
                         RichText::new(if direct {
                             "Opening…"
                         } else {
-                            "Waiting for Freefall…"
+                            "Waiting for desktop runtime…"
                         })
                         .font(FontId::proportional(12.5))
                         .color(t.accent_text),

@@ -34,18 +34,18 @@ fn open_session_store(cfg: &Config) -> Result<SessionStore> {
 )]
 struct Cli {
     /// Path to a JSON config file
-    #[arg(long, global = true, env = "FREEFALL_UI_CONFIG")]
+    #[arg(long, global = true, env = "ANN_CONFIG")]
     config: Option<PathBuf>,
     /// Model preset id or alias (qwen, gemma, phi, custom, or a hosted preset)
     #[arg(short = 'm', long, global = true)]
     model: Option<String>,
-    /// Freefall mode: dry-run, guide, background or drive (asks before each request)
+    /// Desktop mode: dry-run, guide, background or drive (asks before each request)
     #[arg(long, global = true)]
     mode: Option<String>,
     /// Target app for background mode
     #[arg(long, global = true)]
     private: Option<String>,
-    /// Use Freefall's fake screen/backends (offline demo and tests)
+    /// Use simulated screen/backends (offline demo and tests)
     #[arg(long, global = true)]
     fake: bool,
 
@@ -60,7 +60,7 @@ struct Cli {
     about = "Ann Voice Agent desktop window"
 )]
 struct UiCli {
-    #[arg(long, env = "FREEFALL_UI_CONFIG")]
+    #[arg(long, env = "ANN_CONFIG")]
     config: Option<PathBuf>,
     #[arg(short = 'm', long)]
     model: Option<String>,
@@ -175,14 +175,23 @@ enum ConfigCommand {
     Set { key: String, value: String },
 }
 
+fn legacy_config_env() -> Option<PathBuf> {
+    std::env::var_os("FREEFALL_UI_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 fn main_entry_inner() -> i32 {
-    let cli = match Cli::try_parse() {
+    let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
             err.print().ok();
             return if err.use_stderr() { 2 } else { 0 };
         }
     };
+    if cli.config.is_none() {
+        cli.config = legacy_config_env();
+    }
     match run_cli(cli) {
         Ok(code) => code,
         Err(err) => {
@@ -197,13 +206,16 @@ pub fn main_entry() {
 }
 
 pub fn ui_main_entry() {
-    let cli = match UiCli::try_parse() {
+    let mut cli = match UiCli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
             err.print().ok();
             std::process::exit(if err.use_stderr() { 2 } else { 0 });
         }
     };
+    if cli.config.is_none() {
+        cli.config = legacy_config_env();
+    }
     let mut cfg = match Config::load(cli.config.as_deref()) {
         Ok(c) => c,
         Err(err) => {
@@ -927,7 +939,7 @@ fn ensure_provider_consent(cfg: &mut Config, engine: &Engine, opts: &TaskOptions
         return Ok(true);
     };
     println!(
-        "Privacy notice: Freefall will share screen images and task text with {label} ({detail}). Voice commands use the configured speech server."
+        "Privacy notice: the desktop runtime will share screen images and task text with {label} ({detail}). Voice commands use the configured speech server."
     );
     if !std::io::stdin().is_terminal() {
         eprintln!(
@@ -991,7 +1003,7 @@ fn voice_once(
 }
 
 /// Open websites and apps when the request asks only for that. `None`: the
-/// request is for Freefall. Questions go to stderr so `--json` stays clean.
+/// request is for the desktop runtime. Questions go to stderr so `--json` stays clean.
 fn try_launch(
     engine: &Engine,
     store: &mut SessionStore,
@@ -1055,7 +1067,7 @@ fn ask_control() -> Result<bool> {
         return Ok(false);
     }
     eprintln!(
-        "Drive mode: for this one request, Freefall will move your real mouse and type on your real keyboard, in any window, and press Enter by itself, for example to search. It can make up to 30 model requests in 10 minutes. Close anything private first."
+        "Drive mode: for this one request, the desktop runtime will move your real mouse and type on your real keyboard, in any window, and press Enter by itself, for example to search. It can make up to 30 model requests in 10 minutes. Close anything private first."
     );
     eprint!("Press Ctrl+C here to stop it. Type yes to allow: ");
     let mut line = String::new();
@@ -1232,7 +1244,7 @@ fn print_help() {
     println!(
         "Voice & tasks:
   <empty line>                 start/stop push-to-talk and run the transcript
-  <text>                       run a typed request through Freefall
+  <text>                       run a typed request through the desktop runtime
   open gmail and github        open websites or installed apps, after you confirm
   !<shell command>             run a local shell command
   /check-audio <wav>           transcribe a WAV without sharing the screen
@@ -1240,9 +1252,9 @@ fn print_help() {
 Models, mode & session:
   /models                      list selectable model presets
   /model [name]                show or switch model
-  /mode [dry-run|guide|background|drive]  show or switch Freefall mode
+  /mode [dry-run|guide|background|drive]  show or switch desktop mode
   /target [app|off]            target app for background mode
-  /fake [on|off]               toggle Freefall fake screen/backends
+  /fake [on|off]               toggle simulated screen/backends
   /status                      current model, bridge, brain and voice status
   /sessions, /session <id>     list or resume sessions
   /new                         start a new session

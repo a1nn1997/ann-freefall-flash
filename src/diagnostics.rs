@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{home_dir, Config};
+use crate::config::{home_dir, which, Config, RuntimeBackend};
 use crate::engine::Engine;
 use crate::model_presets::PresetProvider;
 
@@ -201,91 +201,115 @@ impl Engine {
             )),
         }
 
-        // Freefall runtime.
-        let apprun = cfg
-            .freefall
-            .apprun
-            .clone()
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                let p = home_dir().join(".local/opt/freefall/squashfs-root/AppRun");
-                p.is_file().then_some(p)
-            });
-        match apprun {
-            Some(path) => checks.push(Check::new(
-                "apprun",
-                "Freefall AppRun",
-                CheckStatus::Ok,
-                path.display().to_string(),
-            )),
-            None => checks.push(Check::new(
-                "apprun",
-                "Freefall AppRun",
-                CheckStatus::Fail,
-                "Not found at ~/.local/opt/freefall/squashfs-root/AppRun (set freefall.apprun)",
-            )),
-        }
-        let client = home_dir().join(".local/opt/freefall/squashfs-root/usr/bin/freefall-linux");
-        checks.push(Check::new(
-            "client",
-            "Freefall Linux client",
-            if client.is_file() {
-                CheckStatus::Ok
-            } else {
-                CheckStatus::Fail
-            },
-            if client.is_file() {
-                client.display().to_string()
-            } else {
-                format!("Missing {}", client.display())
-            },
-        ));
-        let pipewire = Command::new("sh")
-            .args([
-                "-c",
-                "ldconfig -p 2>/dev/null | grep -q 'libpipewire-0.3.so'",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        checks.push(Check::new(
-            "pipewire",
-            "PipeWire library",
-            if pipewire {
-                CheckStatus::Ok
-            } else {
-                CheckStatus::Warn
-            },
-            if pipewire {
-                "libpipewire-0.3.so available for screen capture"
-            } else {
-                "libpipewire-0.3.so not found; install PipeWire's library"
-            },
-        ));
-
-        // Brain status.
-        match self.brain_port() {
-            Some(port) => checks.push(Check::new(
-                "brain",
-                "Freefall brain",
-                CheckStatus::Ok,
-                format!(
-                    "Managed brain running on 127.0.0.1:{port} ({})",
-                    provider_label
-                ),
-            )),
-            None => checks.push(Check::new(
-                "brain",
-                "Freefall brain",
-                CheckStatus::Unknown,
-                format!(
-                    "Starts automatically on the first task (configured port {})",
-                    cfg.brain_port
-                ),
-            )),
+        // Desktop runtime adapter.
+        match cfg.runtime.backend {
+            RuntimeBackend::Command => {
+                let command = cfg
+                    .runtime
+                    .command
+                    .as_deref()
+                    .and_then(|path| which(&path.to_string_lossy()));
+                match command {
+                    Some(path) => checks.push(Check::new(
+                        "runtime",
+                        "Desktop runtime",
+                        CheckStatus::Ok,
+                        format!("command backend · {}", path.display()),
+                    )),
+                    None => checks.push(Check::new(
+                        "runtime",
+                        "Desktop runtime",
+                        CheckStatus::Fail,
+                        "command backend needs an executable runtime.command or ANN_RUNTIME_COMMAND",
+                    )),
+                }
+            }
+            RuntimeBackend::Freefall => {
+                let apprun = cfg
+                    .runtime
+                    .apprun
+                    .clone()
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        let p = home_dir().join(".local/opt/freefall/squashfs-root/AppRun");
+                        p.is_file().then_some(p)
+                    });
+                match apprun {
+                    Some(path) => checks.push(Check::new(
+                        "apprun",
+                        "Desktop runtime (Freefall adapter)",
+                        CheckStatus::Ok,
+                        path.display().to_string(),
+                    )),
+                    None => checks.push(Check::new(
+                        "apprun",
+                        "Desktop runtime (Freefall adapter)",
+                        CheckStatus::Fail,
+                        "Not found at ~/.local/opt/freefall/squashfs-root/AppRun (set runtime.apprun or ANN_RUNTIME_APPRUN)",
+                    )),
+                }
+                let client =
+                    home_dir().join(".local/opt/freefall/squashfs-root/usr/bin/freefall-linux");
+                checks.push(Check::new(
+                    "client",
+                    "Freefall Linux client",
+                    if client.is_file() {
+                        CheckStatus::Ok
+                    } else {
+                        CheckStatus::Fail
+                    },
+                    if client.is_file() {
+                        client.display().to_string()
+                    } else {
+                        format!("Missing {}", client.display())
+                    },
+                ));
+                let pipewire = Command::new("sh")
+                    .args([
+                        "-c",
+                        "ldconfig -p 2>/dev/null | grep -q 'libpipewire-0.3.so'",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                checks.push(Check::new(
+                    "pipewire",
+                    "PipeWire library",
+                    if pipewire {
+                        CheckStatus::Ok
+                    } else {
+                        CheckStatus::Warn
+                    },
+                    if pipewire {
+                        "libpipewire-0.3.so available for screen capture"
+                    } else {
+                        "libpipewire-0.3.so not found; install PipeWire's library"
+                    },
+                ));
+                match self.brain_port() {
+                    Some(port) => checks.push(Check::new(
+                        "brain",
+                        "Freefall brain",
+                        CheckStatus::Ok,
+                        format!(
+                            "Managed brain running on 127.0.0.1:{port} ({})",
+                            provider_label
+                        ),
+                    )),
+                    None => checks.push(Check::new(
+                        "brain",
+                        "Freefall brain",
+                        CheckStatus::Unknown,
+                        format!(
+                            "Starts automatically on the first task (configured port {})",
+                            cfg.brain_port
+                        ),
+                    )),
+                }
+            }
         }
 
         // Whisper / voice.

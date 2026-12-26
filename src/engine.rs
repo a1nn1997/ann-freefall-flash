@@ -1,7 +1,6 @@
 //! Desktop task orchestration: a managed vendor-neutral loopback model gateway,
-//! a managed desktop-runtime brain on a loopback port, and one client run per
-//! voice/text task. The same engine is shared by the interactive CLI and the
-//! native desktop UI.
+//! a configurable desktop runtime (Freefall adapter or any command backend), and
+//! one run per voice/text task. The same engine is shared by the CLI and UI.
 
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
@@ -15,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 
 use crate::bridge::{BridgeInfo, BridgeServer};
-use crate::config::{home_dir, Config, DRIVE_MODE};
+use crate::config::{home_dir, Config, RuntimeBackend, DRIVE_MODE};
 use crate::model_presets::{find_model_preset, PresetProvider};
 use crate::voice::{transcribe_wav_file, Recording, WhisperServer};
 
@@ -124,7 +123,7 @@ fn recordings_dir() -> Result<PathBuf> {
 /// The mode saved for requests this app carried out itself.
 pub const DIRECT_MODE: &str = "direct";
 pub const SIMULATED_LABEL: &str = "Simulated - nothing was changed";
-/// Shown when Freefall ends without a message of its own.
+/// Shown when the desktop runtime ends without a message of its own.
 const NO_MESSAGE: &str = "Finished without a message.";
 
 /// Accepted and refused actions in a client log (`c_0001 ok=true`).
@@ -140,7 +139,7 @@ pub fn action_counts(lines: &[String]) -> (usize, usize) {
     counts
 }
 
-/// Why Freefall refused, in plain words, for a run where every action was
+/// Why the Freefall adapter refused, in plain words, for a run where every action was
 /// refused; `None` when at least one ran or there were none.
 fn all_refused(lines: &[String]) -> Option<String> {
     if !matches!(action_counts(lines), (0, 1..)) {
@@ -157,16 +156,16 @@ fn all_refused(lines: &[String]) -> Option<String> {
     } else if reason.contains("background_unsupported") {
         "Background mode can only press or fill labelled controls in one open app. It cannot move the mouse or press keys."
     } else if reason.is_empty() {
-        "Freefall refused every action."
+        "The desktop runtime refused every action."
     } else {
         return Some(format!(
-            "Nothing was done. Freefall refused every action: {reason}"
+            "Nothing was done. The desktop runtime refused every action: {reason}"
         ));
     };
     Some(format!("Nothing was done. {plain}"))
 }
 
-/// Why Freefall gave up on a task, in plain words; `None` when it did not say.
+/// Why the Freefall adapter gave up on a task, in plain words; `None` when it did not say.
 fn why_stopped(lines: &[String]) -> Option<String> {
     let said = lines
         .iter()
@@ -185,11 +184,11 @@ fn why_stopped(lines: &[String]) -> Option<String> {
         ("log: confirm refused: ", "You stopped it at this step"),
         (
             "log: confirm unanswered: ",
-            "Freefall asked about this step in a notification and got no answer within a minute",
+            "The desktop runtime asked about this step in a notification and got no answer within a minute",
         ),
         (
             "log: confirm false: ",
-            "Freefall stopped before this step, because it needed your yes and could not ask",
+            "The desktop runtime stopped before this step, because it needed your yes and could not ask",
         ),
     ] {
         if let Some(step) = lines.iter().rev().find_map(|l| l.strip_prefix(note)) {
@@ -198,7 +197,7 @@ fn why_stopped(lines: &[String]) -> Option<String> {
         }
     }
     let why = if refused.contains("no_frame_mapping") {
-        "the AI answered too late, about a screen Freefall no longer had. Update Freefall, then try again"
+        "the AI answered too late, about a screen that is no longer available. Update the desktop runtime, then try again"
     } else if refused.contains("open_not_found") {
         "it could not find the app or page it wanted to open"
     } else if refused.contains("user holds a modifier") {
@@ -208,13 +207,13 @@ fn why_stopped(lines: &[String]) -> Option<String> {
             "one step was not allowed. It may need you to do that step yourself"
         } else {
             return Some(format!(
-                "Freefall stopped: one step did not work ({refused})."
+                "Desktop runtime stopped: one step did not work ({refused})."
             ));
         }
     } else {
-        return Some(format!("Freefall stopped: {said}."));
+        return Some(format!("Desktop runtime stopped: {said}."));
     };
-    Some(format!("Freefall stopped: {why}."))
+    Some(format!("Desktop runtime stopped: {why}."))
 }
 
 /// Whether a request asks for something to be done on the computer, rather
@@ -322,6 +321,16 @@ impl Engine {
             || old.provider.timeout_secs != new.provider.timeout_secs
         {
             self.stop_bridge();
+            self.stop_brain();
+        }
+        if old.runtime.backend != new.runtime.backend
+            || old.runtime.command != new.runtime.command
+            || old.runtime.args != new.runtime.args
+            || old.runtime.apprun != new.runtime.apprun
+            || old.runtime.wrapper != new.runtime.wrapper
+            || old.runtime.max_width != new.runtime.max_width
+            || old.runtime.env != new.runtime.env
+        {
             self.stop_brain();
         }
         if old.whisper.binary != new.whisper.binary
@@ -548,6 +557,231 @@ impl Engine {
         ))
     }
 
+    /// Run a task through any configured command-based desktop runtime. The
+    /// executable receives configured arguments followed by the prompt and
+    /// `ANN_RUNTIME_*` environment variables, including the loopback gateway
+    /// URL/token when the selected provider uses the local gateway.
+    #[allow(clippy::too_many_arguments)]
+    fn run_command_task(
+        &self,
+        cfg: &Config,
+        opts: &TaskOptions,
+        prompt: &str,
+        preset: &crate::model_presets::ModelPreset,
+        mode: &str,
+        private_app: Option<&str>,
+        on_event: &mut dyn FnMut(TaskEvent),
+    ) -> TaskResult {
+        let mut result = TaskResult::default();
+        let Some(command) = cfg
+            .runtime
+            .command
+            .clone()
+            .filter(|path| !path.as_os_str().is_empty())
+        else {
+            result.error =
+                Some("Command runtime needs runtime.command or ANN_RUNTIME_COMMAND.".into());
+            return result;
+        };
+        let bridge_info = if preset.provider.uses_bridge() {
+            match self.ensure_bridge() {
+                Ok(info) => Some(info),
+                Err(err) => {
+                    result.error = Some(format!("{err:#}"));
+                    return result;
+                }
+            }
+        } else {
+            None
+        };
+        if self.cancel.load(Ordering::SeqCst) {
+            result.cancelled = true;
+            result.error = Some("Cancelled".into());
+            return result;
+        }
+        let timeout_secs = time_limit(cfg, mode == DRIVE_MODE);
+        on_event(TaskEvent::Stage(format!(
+            "Desktop runtime command: {} (timeout {timeout_secs}s)",
+            command.display()
+        )));
+        let mut cmd = Command::new(&command);
+        cmd.args(&cfg.runtime.args);
+        cmd.arg(prompt);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in &cfg.runtime.env {
+            cmd.env(key, value);
+        }
+        let provider_model = if preset.provider == PresetProvider::Custom {
+            cfg.provider.model.trim()
+        } else {
+            preset.model
+        };
+        cmd.env("ANN_RUNTIME_TASK", prompt)
+            .env("ANN_RUNTIME_MODE", mode)
+            .env("ANN_RUNTIME_MODEL_ID", opts.model_id.as_str())
+            .env("ANN_RUNTIME_PROVIDER_SPEC", cfg.model_spec())
+            .env("ANN_RUNTIME_PROVIDER_URL", cfg.provider_base_url())
+            .env("ANN_RUNTIME_PROVIDER_MODEL", provider_model)
+            .env("ANN_RUNTIME_FAKE", if opts.fake { "1" } else { "0" });
+        if let Some(app) = private_app {
+            cmd.env("ANN_RUNTIME_TARGET", app);
+        }
+        if let Some(info) = &bridge_info {
+            cmd.env("ANN_RUNTIME_GATEWAY_URL", &info.base_url)
+                .env("ANN_RUNTIME_GATEWAY_TOKEN", &info.token);
+        }
+        crate::config::set_parent_death_signal(&mut cmd);
+        let mut child = match crate::config::spawn_long_lived(cmd) {
+            Ok(child) => child,
+            Err(err) => {
+                result.error = Some(format!("failed to start desktop runtime: {err}"));
+                return result;
+            }
+        };
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (tx, rx) = mpsc::channel::<(bool, String)>();
+        let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut readers = Vec::new();
+        if let Some(out) = stdout {
+            let tx = tx.clone();
+            readers.push(std::thread::spawn(move || {
+                for line in BufReader::new(out).lines() {
+                    match line {
+                        Ok(line) => {
+                            let _ = tx.send((false, line));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }));
+        }
+        if let Some(err) = stderr {
+            let tx = tx.clone();
+            let store = stderr_lines.clone();
+            readers.push(std::thread::spawn(move || {
+                for line in BufReader::new(err).lines() {
+                    match line {
+                        Ok(line) => {
+                            store
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(line.clone());
+                            let _ = tx.send((true, line));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }));
+        }
+        drop(tx);
+
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs + 15);
+        let mut exit_status = None;
+        let mut killed = false;
+        let mut cancelled = false;
+        let mut timed_out = false;
+        let mut lines = Vec::<String>::new();
+        let mut stdout_lines = Vec::<String>::new();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(80)) {
+                Ok((is_err, line)) => {
+                    if !is_err {
+                        stdout_lines.push(line.clone());
+                    }
+                    lines.push(line.clone());
+                    on_event(TaskEvent::Line(line));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            }
+            if self.cancel.load(Ordering::SeqCst) {
+                cancelled = true;
+                killed = true;
+                stop_client(&mut child, false);
+                break;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_status = Some(status);
+                    break;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    result.error = Some(format!("waiting for desktop runtime failed: {err}"));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                killed = true;
+                stop_client(&mut child, false);
+                break;
+            }
+        }
+        let drain_deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok((is_err, line)) => {
+                    if !is_err {
+                        stdout_lines.push(line.clone());
+                    }
+                    lines.push(line.clone());
+                    on_event(TaskEvent::Line(line));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= drain_deadline => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        for reader in readers {
+            let _ = reader.join();
+        }
+        result.exit_code = exit_status.and_then(|s| s.code());
+        result.cancelled = cancelled;
+        result.timed_out = timed_out;
+        result.success = !cancelled && !timed_out && !killed && result.exit_code == Some(0);
+        result.lines = lines.clone();
+        result.summary = extract_summary(&lines).or_else(|| {
+            stdout_lines
+                .iter()
+                .rev()
+                .map(|line| line.trim())
+                .find(|line| !line.is_empty())
+                .map(str::to_string)
+        });
+        if result.success {
+            result.summary.get_or_insert_with(|| NO_MESSAGE.into());
+        } else if cancelled {
+            result.error = Some("Cancelled".into());
+        } else if timed_out {
+            result.error = Some(format!("Task timed out after {timeout_secs}s"));
+        } else if let Some(why) = why_stopped(&lines).filter(|_| !result.success) {
+            result.error = Some(why);
+        } else if !result.success {
+            let stderr_tail = stderr_lines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .cloned();
+            let err_line = lines
+                .iter()
+                .rev()
+                .find(|line| line.to_ascii_lowercase().contains("error"))
+                .cloned();
+            result.error = Some(stderr_tail.or(err_line).unwrap_or_else(|| {
+                format!("Desktop runtime exited with code {:?}", result.exit_code)
+            }));
+        }
+        result
+    }
+
     /// `drive`: with the longer limits of a Drive run.
     fn ensure_brain(&self, preset_id: &str, drive: bool) -> Result<u16> {
         let _start = self.brain_start.lock().unwrap_or_else(|e| e.into_inner());
@@ -555,6 +789,9 @@ impl Engine {
             return Err(anyhow!("Cancelled"));
         }
         let cfg = self.config();
+        if cfg.runtime.backend != RuntimeBackend::Freefall {
+            return Err(anyhow!("the configured desktop runtime is command-based"));
+        }
         let preset = find_model_preset(preset_id)
             .ok_or_else(|| anyhow!("unknown model preset `{preset_id}`"))?;
         let preset_id = preset.id;
@@ -588,8 +825,8 @@ impl Engine {
         cfg.ensure_data_dirs()?;
         let apprun = resolve_apprun(&cfg).ok_or_else(|| {
             anyhow!(
-                "Freefall AppRun not found. Expected ~/.local/opt/freefall/squashfs-root/AppRun \
-                 (set freefall.apprun or FREEFALL_UI_APPRUN)."
+                "Freefall runtime entry point not found. Expected ~/.local/opt/freefall/squashfs-root/AppRun \
+                 (set runtime.apprun, ANN_RUNTIME_APPRUN or legacy FREEFALL_UI_APPRUN)."
             )
         })?;
         if self.cancel.load(Ordering::SeqCst) {
@@ -599,8 +836,8 @@ impl Engine {
         let socket_path = home_dir()
             .join(".freefall")
             .join(format!("control-{port}.sock"));
-        let config_path = cfg.data_dir().join("freefall.toml");
-        let toml = generated_freefall_toml(&cfg, preset, bridge_info.as_ref(), drive)?;
+        let config_path = cfg.data_dir().join("runtime.toml");
+        let toml = generated_runtime_toml(&cfg, preset, bridge_info.as_ref(), drive)?;
         std::fs::write(&config_path, toml)
             .with_context(|| format!("writing {}", config_path.display()))?;
 
@@ -623,7 +860,7 @@ impl Engine {
             .stderr(log_err.map(Stdio::from).unwrap_or_else(Stdio::null));
         cmd.env_remove("FREEFALL_OWNER_TOKEN");
         cmd.env_remove("FREEFALL_OWNER_BRAIN");
-        for (k, v) in &cfg.freefall.env {
+        for (k, v) in &cfg.runtime.env {
             cmd.env(k, v);
         }
         if let Some(info) = &bridge_info {
@@ -698,7 +935,7 @@ impl Engine {
         tail_lines(&self.brain_log_path(), max_lines)
     }
 
-    /// Run one request through the Freefall brain and Linux client.
+    /// Run one request through the configured desktop runtime.
     pub fn run_task<F>(&self, opts: &TaskOptions, prompt: &str, mut on_event: F) -> TaskResult
     where
         F: FnMut(TaskEvent),
@@ -825,13 +1062,13 @@ impl Engine {
         }
         let drive = mode == DRIVE_MODE;
         if drive && !opts.allow_control {
-            result.error = Some("Nothing was done: you did not allow Freefall to use your mouse and keyboard for this request.".into());
+            result.error = Some("Nothing was done: you did not allow the desktop runtime to use your mouse and keyboard for this request.".into());
             return result;
         }
         // Drive works on the whole screen, not on one background app.
         let private_app = private_app.filter(|_| !drive);
         let cfg = self.config();
-        if drive {
+        if drive && cfg.runtime.backend == RuntimeBackend::Freefall {
             if let Err(err) = self.prepare_drive(&cfg) {
                 result.error = Some(format!("{err:#}"));
                 return result;
@@ -859,6 +1096,9 @@ impl Engine {
                 .map(|a| format!(" · target {a}"))
                 .unwrap_or_default()
         )));
+        if cfg.runtime.backend == RuntimeBackend::Command {
+            return self.run_command_task(&cfg, opts, prompt, preset, mode, private_app, on_event);
+        }
         let port = match self.ensure_brain(preset.id, drive) {
             Ok(p) => p,
             Err(err) => {
@@ -902,7 +1142,7 @@ impl Engine {
             "--seconds".into(),
             timeout_secs.to_string(),
             "--max-width".into(),
-            cfg.freefall.max_width.clamp(320, 7680).to_string(),
+            cfg.runtime.max_width.clamp(320, 7680).to_string(),
         ];
         if let Some(app) = private_app {
             args.push("--private".into());
@@ -924,7 +1164,7 @@ impl Engine {
             .stderr(Stdio::piped());
         cmd.env_remove("FREEFALL_OWNER_TOKEN");
         cmd.env_remove("FREEFALL_OWNER_BRAIN");
-        for (k, v) in &cfg.freefall.env {
+        for (k, v) in &cfg.runtime.env {
             cmd.env(k, v);
         }
         let owner = self
@@ -1142,7 +1382,7 @@ fn stop_client(child: &mut Child, drive: bool) {
 }
 
 fn resolve_apprun(cfg: &Config) -> Option<PathBuf> {
-    if let Some(path) = &cfg.freefall.apprun {
+    if let Some(path) = &cfg.runtime.apprun {
         if path.is_file() {
             return Some(path.clone());
         }
@@ -1196,7 +1436,7 @@ fn time_limit(cfg: &Config, drive: bool) -> u64 {
     }
 }
 
-fn generated_freefall_toml(
+fn generated_runtime_toml(
     cfg: &Config,
     preset: &crate::model_presets::ModelPreset,
     bridge: Option<&BridgeInfo>,
@@ -1306,7 +1546,7 @@ mod tests {
         ]));
         assert!(why.unwrap().contains("press return (button \"Send\")"));
         let why = why_stopped(&lines(&["log: x: Task stopped: no fresh frame"]));
-        assert_eq!(why.unwrap(), "Freefall stopped: no fresh frame.");
+        assert_eq!(why.unwrap(), "Desktop runtime stopped: no fresh frame.");
         assert_eq!(why_stopped(&lines(&["say: hello"])), None);
     }
 
@@ -1335,7 +1575,7 @@ mod tests {
         let cfg = Config::default();
         let qwen = find_model_preset("qwen").unwrap();
         let limits = |drive| {
-            let toml = generated_freefall_toml(&cfg, qwen, None, drive).unwrap();
+            let toml = generated_runtime_toml(&cfg, qwen, None, drive).unwrap();
             toml.lines()
                 .filter(|l| l.starts_with("max_"))
                 .collect::<Vec<_>>()
@@ -1423,7 +1663,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.fake = true;
         cfg.data_dir = Some(dir.path().join("data"));
-        cfg.freefall.apprun = Some(script);
+        cfg.runtime.apprun = Some(script);
         cfg.brain_port = port;
         let engine = Arc::new(Engine::new(cfg));
         let opts = TaskOptions {
@@ -1462,14 +1702,14 @@ mod tests {
             token: "t".into(),
             base_url: "http://127.0.0.1:18770/v1".into(),
         };
-        let toml = generated_freefall_toml(&cfg, fast, Some(&bridge), false).unwrap();
+        let toml = generated_runtime_toml(&cfg, fast, Some(&bridge), false).unwrap();
         assert!(
             toml.contains("provider = \"openai-compatible:opencode-go/deepseek-v4.1-flash-fast\"")
         );
         assert!(toml.contains("openai-compatible = \"http://127.0.0.1:18770/v1\""));
         let qwen = find_model_preset("qwen").unwrap();
         cfg.model = qwen.id.into();
-        let toml = generated_freefall_toml(&cfg, qwen, None, true).unwrap();
+        let toml = generated_runtime_toml(&cfg, qwen, None, true).unwrap();
         assert!(toml.contains("provider = \"ollama:qwen3.5:4b\""));
 
         // Custom provider: arbitrary OpenAI-compatible model through the local gateway.
@@ -1477,7 +1717,7 @@ mod tests {
         cfg.provider.base_url = "https://provider.example/v1".into();
         cfg.provider.model = "vendor/model-x".into();
         let custom = find_model_preset("custom").unwrap();
-        let toml = generated_freefall_toml(&cfg, custom, Some(&bridge), false).unwrap();
+        let toml = generated_runtime_toml(&cfg, custom, Some(&bridge), false).unwrap();
         assert!(toml.contains("provider = \"openai-compatible:custom/vendor/model-x\""));
         assert!(toml.contains("openai-compatible = \"http://127.0.0.1:18770/v1\""));
     }
@@ -1554,7 +1794,7 @@ else:
 "#,
         );
         let mut cfg = Config::default();
-        cfg.freefall.apprun = Some(exe);
+        cfg.runtime.apprun = Some(exe);
         cfg.data_dir = Some(tmp.path().join("data"));
         cfg.brain_port = TcpListener::bind(("127.0.0.1", 0))
             .unwrap()
@@ -1590,6 +1830,78 @@ else:
         );
     }
     #[test]
+    fn command_backend_runs_configured_executable_with_runtime_contract() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("runtime");
+        script(
+            &exe,
+            r#"#!/bin/sh
+set -eu
+[ "$1" = "first" ]
+[ "$2" = "hello command runtime" ]
+[ "$ANN_RUNTIME_TASK" = "hello command runtime" ]
+[ "$ANN_RUNTIME_MODE" = "dry-run" ]
+[ "$ANN_RUNTIME_PROVIDER_MODEL" = "qwen3.5:4b" ]
+[ "$ANN_RUNTIME_PROVIDER_SPEC" = "ollama:qwen3.5:4b" ]
+[ "$ANN_RUNTIME_FAKE" = "1" ]
+echo "runtime-arg:$1"
+echo "say: runtime ok"
+"#,
+        );
+        let mut cfg = Config::default();
+        cfg.data_dir = Some(tmp.path().join("data"));
+        cfg.runtime.backend = crate::config::RuntimeBackend::Command;
+        cfg.runtime.command = Some(exe);
+        cfg.runtime.args = vec!["first".into()];
+        let engine = Engine::new(cfg.clone());
+        let opts = TaskOptions::from_config(&cfg);
+        let opts = TaskOptions {
+            model_id: "qwen".into(),
+            fake: true,
+            ..opts
+        };
+        let result = engine.run_task(&opts, "hello command runtime", |_| {});
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.summary.as_deref(), Some("runtime ok"));
+        assert!(result.lines.iter().any(|l| l.contains("runtime-arg:first")));
+        assert!(engine.brain_port().is_none());
+    }
+
+    #[test]
+    fn command_backend_receives_loopback_gateway_contract_for_hosted_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("runtime");
+        script(
+            &exe,
+            r#"#!/bin/sh
+set -eu
+[ -n "$ANN_RUNTIME_GATEWAY_URL" ]
+[ -n "$ANN_RUNTIME_GATEWAY_TOKEN" ]
+[ "$ANN_RUNTIME_PROVIDER_MODEL" = "vendor/model-x" ]
+[ "$ANN_RUNTIME_PROVIDER_SPEC" = "openai-compatible:custom/vendor/model-x" ]
+echo "say: bridge contract ok"
+"#,
+        );
+        let mut cfg = Config::default();
+        cfg.data_dir = Some(tmp.path().join("data"));
+        cfg.model = "custom".into();
+        cfg.provider.base_url = "https://provider.example/v1".into();
+        cfg.provider.model = "vendor/model-x".into();
+        cfg.bridge_port = 0;
+        cfg.runtime.backend = crate::config::RuntimeBackend::Command;
+        cfg.runtime.command = Some(exe);
+        let engine = Engine::new(cfg.clone());
+        let opts = TaskOptions {
+            fake: true,
+            ..TaskOptions::from_config(&cfg)
+        };
+        let result = engine.run_task(&opts, "hello hosted", |_| {});
+        assert!(result.success, "{result:?}");
+        assert_eq!(result.summary.as_deref(), Some("bridge contract ok"));
+        assert!(engine.bridge_status().is_some());
+    }
+
+    #[test]
     fn denied_task_never_starts_brain() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = Config {
@@ -1604,7 +1916,7 @@ else:
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ui"))]
 impl Engine {
     pub(crate) fn end_test_whisper(&self) {
         self.whisper

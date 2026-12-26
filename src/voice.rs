@@ -133,13 +133,13 @@ impl WhisperServer {
         let model = &config.whisper.model;
         if !binary.is_file() {
             bail!(
-                "Whisper server binary not found at {} (set whisper.binary or FREEFALL_UI_WHISPER_BIN)",
+                "Whisper server binary not found at {} (set whisper.binary or ANN_WHISPER_BIN)",
                 binary.display()
             );
         }
         if !model.is_file() {
             bail!(
-                "Whisper model not found at {} (set whisper.model or FREEFALL_UI_WHISPER_MODEL)",
+                "Whisper model not found at {} (set whisper.model or ANN_WHISPER_MODEL)",
                 model.display()
             );
         }
@@ -526,7 +526,7 @@ mod cleanup_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ui"))]
 impl WhisperServer {
     pub(crate) fn end_test_child(&mut self) {
         let own = self.child.as_mut().expect("a managed test child");

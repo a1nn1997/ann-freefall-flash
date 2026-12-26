@@ -731,7 +731,7 @@ impl ModelPreset {
     /// The `vendor:model` spec handed to the desktop runtime. For the custom
     /// preset, callers should use `Config::model_spec()` so the configured model
     /// id is included.
-    pub fn freefall_provider_spec(&self) -> String {
+    pub fn provider_spec(&self) -> String {
         match self.provider {
             PresetProvider::Ollama => format!("ollama:{}", self.model),
             PresetProvider::Custom => "openai-compatible:custom".into(),
@@ -811,10 +811,10 @@ mod tests {
     }
 
     #[test]
-    fn builds_freefall_provider_specs() {
+    fn builds_provider_specs() {
         let fast = resolve_model_preset("deepseek-flash-fast").unwrap();
         assert_eq!(
-            fast.freefall_provider_spec(),
+            fast.provider_spec(),
             "openai-compatible:opencode-go/deepseek-v4.1-flash-fast"
         );
         assert_eq!(
@@ -822,17 +822,14 @@ mod tests {
             "opencode-go/deepseek-v4.1-flash-fast"
         );
         let qwen = resolve_model_preset("qwen").unwrap();
-        assert_eq!(qwen.freefall_provider_spec(), "ollama:qwen3.5:4b");
+        assert_eq!(qwen.provider_spec(), "ollama:qwen3.5:4b");
         let opencode = resolve_model_preset("opencode/big-pickle").unwrap();
         assert_eq!(
-            opencode.freefall_provider_spec(),
+            opencode.provider_spec(),
             "openai-compatible:opencode/big-pickle"
         );
         let sarvam = resolve_model_preset("sarvam/gemma4").unwrap();
-        assert_eq!(
-            sarvam.freefall_provider_spec(),
-            "openai-compatible:sarvam/gemma4"
-        );
+        assert_eq!(sarvam.provider_spec(), "openai-compatible:sarvam/gemma4");
         let go_models = models_for_provider(PresetProvider::OpenCodeGo);
         assert!(go_models.contains(&"deepseek-v4.1-flash-fast"));
         assert!(go_models.contains(&"deepseek-v4.1-flash"));

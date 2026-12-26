@@ -1,5 +1,6 @@
 //! Configuration: defaults <- config JSON <- environment, persisted under
-//! `~/.config/freefall-ui/config.json` (or `FREEFALL_UI_CONFIG`).
+//! `~/.config/ann-voice-agent/config.json` (or `ANN_CONFIG`). Existing configs
+//! in `~/.config/freefall-ui/config.json` or `FREEFALL_UI_CONFIG` still load.
 
 use std::path::{Path, PathBuf};
 
@@ -39,25 +40,61 @@ impl Default for WhisperConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuntimeBackend {
+    /// Freefall-compatible brain and Linux client (default adapter).
+    #[default]
+    Freefall,
+    /// Any executable that accepts the runtime contract documented in README.
+    Command,
+}
+
+impl RuntimeBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuntimeBackend::Freefall => "freefall",
+            RuntimeBackend::Command => "command",
+        }
+    }
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "freefall" | "" => Ok(Self::Freefall),
+            "command" | "custom" | "exec" => Ok(Self::Command),
+            other => bail!("unknown runtime backend `{other}` (use freefall or command)"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FreefallRuntime {
-    /// Extracted AppImage entry point, normally `~/.local/opt/freefall/squashfs-root/AppRun`.
+pub struct DesktopRuntime {
+    /// Runtime adapter: `freefall` (default) or `command`.
+    pub backend: RuntimeBackend,
+    /// Executable used by the generic `command` backend. It receives configured
+    /// `args` followed by the task prompt, plus `ANN_RUNTIME_*` environment.
+    pub command: Option<PathBuf>,
+    /// Extra arguments placed before the prompt for the `command` backend.
+    pub args: Vec<String>,
+    /// Freefall adapter: extracted AppImage entry point.
     pub apprun: Option<PathBuf>,
-    /// Optional Freefall wrapper script used for diagnostics.
+    /// Freefall adapter: optional wrapper script used for diagnostics.
     pub wrapper: Option<PathBuf>,
-    /// Extra environment variables forwarded to the brain and client.
+    /// Extra environment variables forwarded to the runtime.
     pub env: std::collections::BTreeMap<String, String>,
-    /// Width cap sent to the Linux client for screenshots.
+    /// Width cap sent to Freefall's Linux client for screenshots.
     pub max_width: u32,
 }
 
-impl Default for FreefallRuntime {
+impl Default for DesktopRuntime {
     fn default() -> Self {
         let home = home_dir();
         let apprun = home.join(".local/opt/freefall/squashfs-root/AppRun");
         let wrapper = home.join(".local/bin/freefall");
         Self {
+            backend: RuntimeBackend::Freefall,
+            command: None,
+            args: Vec::new(),
             apprun: apprun.is_file().then_some(apprun),
             wrapper: wrapper.is_file().then_some(wrapper),
             env: Default::default(),
@@ -110,19 +147,22 @@ impl Default for UiConfig {
 pub struct Config {
     /// Model preset id (`custom`, `qwen`, `gemma`, `phi`, ...).
     pub model: String,
-    /// Freefall mode: `dry-run`, `guide`, `background` (needs `private_app`)
+    /// Desktop mode: `dry-run`, `guide`, `background` (needs `private_app`)
     /// or `drive`, which is only for the running app and never saved.
     pub mode: String,
     /// Target application for background mode (`--private APP`).
     pub private_app: Option<String>,
-    /// Use Freefall's fake screen/backends (safe offline demo and tests).
+    /// Use simulated screen/backends (safe offline demo and tests).
     pub fake: bool,
     pub task_timeout_secs: u64,
     pub brain_port: u16,
     pub bridge_port: u16,
     pub recorder: PathBuf,
     pub whisper: WhisperConfig,
-    pub freefall: FreefallRuntime,
+    /// Desktop runtime configuration. Canonical JSON key `runtime`; legacy
+    /// configs using `freefall` are still accepted.
+    #[serde(rename = "runtime", alias = "freefall")]
+    pub runtime: DesktopRuntime,
     pub provider: ProviderConfig,
     pub ui: UiConfig,
     /// Override data directory (`sessions.json`, logs, temp brain config).
@@ -148,7 +188,7 @@ impl Default for Config {
             bridge_port: 18770,
             recorder: PathBuf::from("/usr/bin/pw-record"),
             whisper: WhisperConfig::default(),
-            freefall: FreefallRuntime::default(),
+            runtime: DesktopRuntime::default(),
             provider: ProviderConfig::default(),
             ui: UiConfig::default(),
             data_dir: None,
@@ -158,7 +198,7 @@ impl Default for Config {
     }
 }
 
-/// Freefall uses the real mouse and keyboard, after a yes for each request.
+/// Drive mode uses the real mouse and keyboard, after a yes for each request.
 pub const DRIVE_MODE: &str = "drive";
 
 pub fn is_mode(mode: &str) -> bool {
@@ -187,10 +227,18 @@ pub fn xdg_data_home() -> PathBuf {
 }
 
 pub fn default_config_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("FREEFALL_UI_CONFIG").filter(|v| !v.is_empty()) {
-        return PathBuf::from(path);
+    for key in ["ANN_CONFIG", "FREEFALL_UI_CONFIG"] {
+        if let Some(path) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            return PathBuf::from(path);
+        }
     }
-    xdg_config_home().join("freefall-ui").join("config.json")
+    let base = xdg_config_home();
+    let canonical = base.join("ann-voice-agent").join("config.json");
+    let legacy = base.join("freefall-ui").join("config.json");
+    if !canonical.exists() && legacy.exists() {
+        return legacy;
+    }
+    canonical
 }
 
 pub fn which(program: &str) -> Option<PathBuf> {
@@ -250,9 +298,16 @@ impl Config {
     }
 
     pub fn data_dir(&self) -> PathBuf {
-        self.data_dir
-            .clone()
-            .unwrap_or_else(|| xdg_data_home().join("freefall-ui"))
+        self.data_dir.clone().unwrap_or_else(|| {
+            let base = xdg_data_home();
+            let canonical = base.join("ann-voice-agent");
+            let legacy = base.join("freefall-ui");
+            if !canonical.exists() && legacy.exists() {
+                legacy
+            } else {
+                canonical
+            }
+        })
     }
 
     pub fn logs_dir(&self) -> PathBuf {
@@ -329,7 +384,7 @@ impl Config {
         if preset.provider == crate::model_presets::PresetProvider::Custom {
             format!("openai-compatible:custom/{}", self.provider.model.trim())
         } else {
-            preset.freefall_provider_spec()
+            preset.provider_spec()
         }
     }
 
@@ -366,34 +421,48 @@ impl Config {
         if let Some(v) = env_key {
             self.provider.api_key = Some(v);
         }
-        if let Some(v) = env("FREEFALL_UI_MODE") {
+        if let Some(v) = env("ANN_MODE").or_else(|| env("FREEFALL_UI_MODE")) {
             self.mode = v;
         }
-        if let Some(v) = env("FREEFALL_UI_PRIVATE") {
+        if let Some(v) = env("ANN_PRIVATE_APP").or_else(|| env("FREEFALL_UI_PRIVATE")) {
             self.private_app = Some(v);
         }
-        if let Some(v) = env("FREEFALL_UI_FAKE") {
+        if let Some(v) = env("ANN_FAKE").or_else(|| env("FREEFALL_UI_FAKE")) {
             self.fake = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
         }
-        if let Some(v) = env("FREEFALL_UI_DATA_DIR") {
+        if let Some(v) = env("ANN_DATA_DIR").or_else(|| env("FREEFALL_UI_DATA_DIR")) {
             self.data_dir = Some(PathBuf::from(v));
         }
-        if let Some(v) = env("FREEFALL_UI_APPRUN") {
-            self.freefall.apprun = Some(PathBuf::from(v));
+        if let Some(v) = env("ANN_RUNTIME_BACKEND") {
+            if let Ok(backend) = RuntimeBackend::parse(&v) {
+                self.runtime.backend = backend;
+            }
         }
-        if let Some(v) = env("FREEFALL_UI_WHISPER_BIN") {
+        if let Some(v) = env("ANN_RUNTIME_COMMAND") {
+            self.runtime.command = Some(PathBuf::from(v));
+        }
+        if let Some(v) = env("ANN_RUNTIME_APPRUN").or_else(|| env("FREEFALL_UI_APPRUN")) {
+            self.runtime.apprun = Some(PathBuf::from(v));
+        }
+        if let Some(v) = env("ANN_WHISPER_BIN").or_else(|| env("FREEFALL_UI_WHISPER_BIN")) {
             self.whisper.binary = PathBuf::from(v);
         }
-        if let Some(v) = env("FREEFALL_UI_WHISPER_MODEL") {
+        if let Some(v) = env("ANN_WHISPER_MODEL").or_else(|| env("FREEFALL_UI_WHISPER_MODEL")) {
             self.whisper.model = PathBuf::from(v);
         }
-        if let Some(v) = env("FREEFALL_UI_WHISPER_URL") {
+        if let Some(v) = env("ANN_WHISPER_URL").or_else(|| env("FREEFALL_UI_WHISPER_URL")) {
             self.whisper.url = Some(v);
         }
-        if let Some(v) = env("FREEFALL_UI_BRAIN_PORT").and_then(|v| v.parse().ok()) {
+        if let Some(v) = env("ANN_BRAIN_PORT")
+            .or_else(|| env("FREEFALL_UI_BRAIN_PORT"))
+            .and_then(|v| v.parse().ok())
+        {
             self.brain_port = v;
         }
-        if let Some(v) = env("FREEFALL_UI_BRIDGE_PORT").and_then(|v| v.parse().ok()) {
+        if let Some(v) = env("ANN_BRIDGE_PORT")
+            .or_else(|| env("FREEFALL_UI_BRIDGE_PORT"))
+            .and_then(|v| v.parse().ok())
+        {
             self.bridge_port = v;
         }
     }
@@ -436,6 +505,16 @@ impl Config {
         }
         if self.task_timeout_secs < 10 {
             bail!("task_timeout_secs must be at least 10");
+        }
+        if self.runtime.backend == RuntimeBackend::Command
+            && self
+                .runtime
+                .command
+                .as_ref()
+                .map(|p| p.as_os_str().is_empty())
+                .unwrap_or(true)
+        {
+            bail!("the command runtime backend needs runtime.command");
         }
         Ok(())
     }
@@ -497,8 +576,24 @@ impl Config {
                     Some(value.trim().to_string())
                 };
             }
-            "freefall.apprun" | "apprun" => {
-                self.freefall.apprun = Some(PathBuf::from(value));
+            "runtime.backend" | "backend" => {
+                self.runtime.backend = RuntimeBackend::parse(value)?;
+            }
+            "runtime.command" | "command" => {
+                self.runtime.command = if value.trim().is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(value.trim()))
+                };
+            }
+            "runtime.args" | "args" => {
+                self.runtime.args = value
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect();
+            }
+            "runtime.apprun" | "freefall.apprun" | "apprun" => {
+                self.runtime.apprun = Some(PathBuf::from(value));
             }
             "provider.base_url" | "base_url" => {
                 self.provider.base_url = value.trim().to_string();
@@ -526,7 +621,7 @@ impl Config {
             other => bail!(
                 "unknown config key `{other}`. Try model, mode, private_app, fake, timeout, \
                  brain_port, bridge_port, recorder, whisper.binary, whisper.model, theme, \
-                 provider.base_url, provider.model, provider.api_key"
+                 runtime.backend, runtime.command, runtime.args, provider.base_url, provider.model, provider.api_key"
             ),
         }
         self.validate()
@@ -694,6 +789,47 @@ mod tests {
         assert_eq!(cfg.model_spec(), "openai-compatible:custom/vendor/model-x");
         assert!(cfg.uses_bridge());
         assert!(cfg.model_label().contains("vendor/model-x"));
+    }
+
+    #[test]
+    fn command_runtime_backend_validates_and_accepts_keys() {
+        let mut invalid = Config::default();
+        invalid.runtime.backend = RuntimeBackend::Command;
+        assert!(
+            invalid.validate().is_err(),
+            "command backend needs a command"
+        );
+
+        let mut cfg = Config::default();
+        cfg.set_key("runtime.command", "/bin/echo").unwrap();
+        cfg.set_key("runtime.args", "hello world").unwrap();
+        cfg.set_key("runtime.backend", "command").unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.runtime.backend, RuntimeBackend::Command);
+        assert_eq!(cfg.runtime.args, vec!["hello", "world"]);
+        assert_eq!(
+            cfg.runtime.command.as_deref(),
+            Some(std::path::Path::new("/bin/echo"))
+        );
+    }
+
+    #[test]
+    fn legacy_freefall_config_field_loads_as_runtime_and_saves_canonical() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.json");
+        std::fs::write(
+            &path,
+            r#"{"freefall":{"backend":"command","command":"/bin/true","args":["task"]}}"#,
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&path)).unwrap();
+        assert_eq!(cfg.runtime.backend, RuntimeBackend::Command);
+        assert_eq!(cfg.runtime.args, vec!["task"]);
+        cfg.save().unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved.get("runtime").is_some());
+        assert!(saved.get("freefall").is_none());
     }
 
     #[test]

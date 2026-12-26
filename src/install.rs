@@ -32,21 +32,30 @@ pub struct InstallReport {
 }
 
 fn default_bin_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FREEFALL_UI_BIN_DIR").filter(|v| !v.is_empty()) {
+    if let Some(dir) = std::env::var_os("ANN_BIN_DIR")
+        .or_else(|| std::env::var_os("FREEFALL_UI_BIN_DIR"))
+        .filter(|v| !v.is_empty())
+    {
         return PathBuf::from(dir);
     }
     home_dir().join(".local/bin")
 }
 
 fn default_desktop_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FREEFALL_UI_DESKTOP_DIR").filter(|v| !v.is_empty()) {
+    if let Some(dir) = std::env::var_os("ANN_DESKTOP_DIR")
+        .or_else(|| std::env::var_os("FREEFALL_UI_DESKTOP_DIR"))
+        .filter(|v| !v.is_empty())
+    {
         return PathBuf::from(dir);
     }
     xdg_data_home().join("applications")
 }
 
 fn default_icon_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FREEFALL_UI_ICON_DIR").filter(|v| !v.is_empty()) {
+    if let Some(dir) = std::env::var_os("ANN_ICON_DIR")
+        .or_else(|| std::env::var_os("FREEFALL_UI_ICON_DIR"))
+        .filter(|v| !v.is_empty())
+    {
         return PathBuf::from(dir);
     }
     xdg_data_home().join("icons/hicolor/512x512/apps")
